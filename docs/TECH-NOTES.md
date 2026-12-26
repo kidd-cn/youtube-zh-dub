@@ -67,7 +67,7 @@
 - 以确定性模拟验证（`tests/scheduler.test.js`、`tests/longrun.test.js`，`node --test`）：
   - 整句为单位；视频暂停 → TTS `pause`，继续 → `resume`；seek → 立即 `cancel` 并在新位置重排。
   - 译文长于时间槽时自适应加快，**上限 1.3x**（`baseRate * videoRate` 也钳制在 ≤1.3）；仍追不上时，当下一句已经开始或滞后超过 2.5s，取消当前朗读并跳到画面当前句；若当前句已晚于起点 2s 才拿到译文则跳过等待下一句。
-  - 翻译失败（重试 2 次后）跳过该句并记录错误；单句失败不中断整条链路。
+  - 翻译失败（免费模型回退链全部尝试后：429 立即换下一免费模型，整链失败短退避再重试 2 轮）跳过该句并记录错误（含已尝试的模型链）；单句失败不中断整条链路。
   - 视频倍速变化后新句按新倍率重算语速（上限 1.3x）。
   - 广告：暂停/恢复朗读（内容侧同时切回原声，广告结束再静音原视频）。
   - 连续播放 30 分钟与 20 次暂停/拖动/切原声模拟测试通过。
@@ -89,6 +89,6 @@
 
 ## 5. 平台 API（智谱）核对
 
-- 翻译：`POST https://open.bigmodel.cn/api/paas/v4/chat/completions`，`model: "glm-4.7-flash"`（官方文档确认存在，免费模型页），OpenAI 兼容 `messages`；GLM-4.7 系列默认开启 Thinking，为降低首句延迟请求里显式带 `"thinking": {"type": "disabled"}`。
+- 翻译：`POST https://open.bigmodel.cn/api/paas/v4/chat/completions`，免费文本模型回退链 `glm-4.7-flash` → `glm-4-flash-250414`（2026-12-26 依据官方定价页 `docs.bigmodel.cn/cn/guide/start/pricing.md` 核对：免费文本模型仅此两个；`glm-4.5-flash` 已于 2026-01-30 下线并入 `glm-4.7-flash`，GLM-Z1 系列已下线，均不加入链），OpenAI 兼容 `messages`；GLM-4.7 系列默认开启 Thinking，为降低首句延迟请求里显式带 `"thinking": {"type": "disabled"}`（z1 等内置思考的模型不带该参数）。429 区分模型限流（`code=rate_limit`，换下一免费模型）与额度不足（`code=quota`，不换模型）；service worker 按视频记住上次成功的模型。
 - ASR：`glm-asr-2512`（见上）；也支持 `file_base64` 字段，但实现走 multipart `file`（Blob/File）以匹配文档示例。
 - 所有请求仅直连 `https://open.bigmodel.cn`；API Key 只放 `chrome.storage.local`，后台 service worker 读取，不注入页面 DOM。

@@ -466,7 +466,9 @@
           if (err.code) meta.push('code=' + err.code);
           if (err.status) meta.push('HTTP ' + err.status);
           if (err.detail) meta.push(String(err.detail).replace(/\s+/g, ' ').slice(0, 240));
-          showNote($('key-note'), 'Key 测试失败：' + (err.message || '未知错误') + (meta.length ? '（' + meta.join(' · ') + '）' : ''), true);
+          // keyValid：Key 认证已通过（如 429 限流/额度），错误文案以“Key 有效…”开头，不是 Key 问题
+          const prefix = resp && resp.keyValid ? 'Key 测试：' : 'Key 测试失败：';
+          showNote($('key-note'), prefix + (err.message || '未知错误') + (meta.length ? '（' + meta.join(' · ') + '）' : ''), true);
           if (err.code === 'messaging') checkBackground();
         }
         await pollState();

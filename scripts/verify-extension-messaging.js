@@ -274,7 +274,8 @@ async function main() {
     await runTestKeyCase('TEST_API_KEY 404', ['Key 测试失败', 'code=not_found', 'HTTP 404', 'model not found']);
 
     mockMode = '429';
-    await runTestKeyCase('TEST_API_KEY 429', ['Key 测试失败', 'code=rate_limit', 'HTTP 429', 'rate limited']);
+    // 429 = Key 认证已通过、免费模型限流/繁忙：提示以“Key 有效”开头并附回退链结果
+    await runTestKeyCase('TEST_API_KEY 429', ['Key 有效', '限流/繁忙', 'code=rate_limit', 'HTTP 429', 'rate limited']);
 
     mockMode = 'network';
     await runTestKeyCase('TEST_API_KEY network', ['Key 测试失败', 'code=network', '网络请求失败']);

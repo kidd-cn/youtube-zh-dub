@@ -17,7 +17,25 @@
       this.status = extra && extra.status != null ? extra.status : 0;
       this.retryable = !!(extra && extra.retryable);
       this.detail = extra && extra.detail ? extra.detail : '';
+      // 429 细分：'model_busy'（模型限流/繁忙，可换模型重试）| 'quota'（账户额度不足，换模型无效）
+      this.rateLimitKind = extra && extra.rateLimitKind ? extra.rateLimitKind : '';
+      // 该错误是“这个模型不可用”（404/模型不存在）：换下一个模型可能解决
+      this.modelUnavailable = !!(extra && extra.modelUnavailable);
+      // 回退链失败时已尝试过的模型列表
+      this.triedModels = extra && Array.isArray(extra.triedModels) ? extra.triedModels.slice() : [];
     }
+  }
+
+  // 429 且 body 指向账户额度/余额（与“模型繁忙”不同，重试或换模型都无效）
+  function isQuotaErrorBody(detail, errorCode) {
+    const text = String(detail || '');
+    return /余额不足|额度|欠费|余额|quota|insufficient|balance|billing|arrears/i.test(text) ||
+      String(errorCode || '') === '1113';
+  }
+
+  // 400/404 body 中指向“该模型不存在/无权限”的特征：换下一个免费模型可能解决
+  function isModelUnavailableBody(detail) {
+    return /模型不存在|无权限使用该模型|model (does not exist|not (?:found|exist|available))|does not exist|unknown model/i.test(String(detail || ''));
   }
 
   function authError(message) {
@@ -61,15 +79,27 @@
     ];
   }
 
+  // 推理模型（如 z1 系列）内置深度思考，不接受 thinking 关闭参数；其余默认关闭 thinking 换取低延迟。
+  function modelSupportsThinkingControl(model) {
+    const m = String(model || '');
+    const prefixes = (C.THINKING_UNSUPPORTED_MODEL_PREFIXES || ['glm-z1']);
+    for (let i = 0; i < prefixes.length; i++) {
+      if (m.indexOf(prefixes[i]) === 0) return false;
+    }
+    return true;
+  }
+
   function buildTranslationRequestBody(input) {
-    return {
-      model: input.model || C.TRANSLATION_MODEL || 'glm-4.7-flash',
+    const model = input.model || C.TRANSLATION_MODEL || 'glm-4.7-flash';
+    const body = {
+      model: model,
       messages: buildTranslationMessages(input),
-      thinking: { type: 'disabled' },
       temperature: 0.3,
       max_tokens: C.MAX_OUTPUT_TOKENS || 384,
       stream: false
     };
+    if (modelSupportsThinkingControl(model)) body.thinking = { type: 'disabled' };
+    return body;
   }
 
   function parseTranslationResponse(json) {
@@ -89,9 +119,13 @@
   function classifyHttpError(status, bodyText) {
     const body = String(bodyText || '').slice(0, 500);
     let detail = body;
+    let upstreamErrorCode = '';
     try {
       const j = JSON.parse(bodyText);
-      if (j && j.error) detail = j.error.message || j.error.code || body;
+      if (j && j.error) {
+        detail = j.error.message || j.error.code || body;
+        upstreamErrorCode = String(j.error.code || '');
+      }
     } catch (e) { /* keep raw body */ }
     if (status === 401) {
       return new GlmApiError('auth', 'GLM API Key 无效或已过期（HTTP 401），请在扩展 popup 检查/重新保存 Key' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
@@ -100,13 +134,19 @@
       return new GlmApiError('auth', 'GLM API 拒绝访问（HTTP 403）：Key 无权限、账户受限或欠费，请检查 Key 与账户状态' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
     }
     if (status === 404) {
-      return new GlmApiError('not_found', 'GLM API 接口或模型不存在（HTTP 404），请确认扩展版本与模型配置' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
+      return new GlmApiError('not_found', 'GLM API 接口或模型不存在（HTTP 404），请确认扩展版本与模型配置' + (detail ? '：' + detail : ''), { status: status, retryable: false, modelUnavailable: true, detail: detail });
     }
     if (status === 429) {
-      return new GlmApiError('rate_limit', '智谱 API 限流或额度不足（HTTP 429），请稍后重试并检查账户额度' + (detail ? '：' + detail : ''), { status: status, retryable: true, detail: detail });
+      if (isQuotaErrorBody(detail, upstreamErrorCode)) {
+        return new GlmApiError('quota', '智谱账户额度不足或欠费（HTTP 429），与模型限流无关，请前往智谱开放平台检查余额/充值' + (detail ? '：' + detail : ''), { status: status, retryable: false, rateLimitKind: 'quota', detail: detail });
+      }
+      return new GlmApiError('rate_limit', '免费翻译模型当前限流/繁忙（HTTP 429：该模型访问量过大），将自动尝试下一个免费模型，请稍后重试' + (detail ? '：' + detail : ''), { status: status, retryable: true, rateLimitKind: 'model_busy', detail: detail });
     }
     if (status >= 500) {
       return new GlmApiError('server', '智谱 API 服务错误（HTTP ' + status + '），请稍后重试' + (detail ? '：' + detail : ''), { status: status, retryable: true, detail: detail });
+    }
+    if (isModelUnavailableBody(detail)) {
+      return new GlmApiError('not_found', '该模型不存在或当前 Key 无权使用（HTTP ' + status + '），将自动尝试下一个免费模型' + (detail ? '：' + detail : ''), { status: status, retryable: false, modelUnavailable: true, detail: detail });
     }
     return new GlmApiError('api_error', '智谱 API 请求失败（HTTP ' + status + '）' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
   }
@@ -164,6 +204,9 @@
     const retryCount = opts.retryCount != null ? opts.retryCount : (C.RETRY_COUNT != null ? C.RETRY_COUNT : 2);
     const baseDelay = opts.baseDelayMs != null ? opts.baseDelayMs : (C.RETRY_BASE_MS || 600);
     const sleepFn = opts.sleepFn || (U.sleep ? U.sleep : function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); });
+    // 默认沿用旧行为：按 retryable 标记决定重试；调用方可传 shouldRetry 进一步收窄
+    // （翻译回退链用它排除“模型限流 429”——429 不在同模型上重试，直接换下一个模型）。
+    const shouldRetry = opts.shouldRetry || function (err) { return !err || err.retryable !== false; };
     let attempt = 0;
     let lastErr = null;
     while (attempt <= retryCount) {
@@ -171,7 +214,7 @@
         return await fn(attempt);
       } catch (err) {
         lastErr = err;
-        const retryable = !err || err.retryable !== false;
+        const retryable = shouldRetry(err);
         if (!retryable || attempt === retryCount) break;
         if (typeof opts.onRetry === 'function') opts.onRetry(err, attempt + 1);
         await sleepFn(baseDelay * Math.pow(2, attempt));
@@ -181,48 +224,160 @@
     throw lastErr || new GlmApiError('unknown', '未知错误', { retryable: false });
   }
 
+  // ---------------------------------------------------------------------------
+  // 免费文本模型回退链（PRD 5.2 / 8）：优先 glm-4.7-flash，429/5xx/超时/模型不可用时
+  // 立即换下一个免费模型；一轮全部失败后短暂等待整链重试；全程只用免费模型。
+  // ---------------------------------------------------------------------------
+  function resolveModelChain(input) {
+    if (input && Array.isArray(input.models) && input.models.length) {
+      const list = input.models.map(function (m) { return String(m || '').trim(); }).filter(Boolean);
+      if (list.length) return list;
+    }
+    if (input && input.model) return [String(input.model)];
+    const chain = C.TRANSLATION_MODEL_CHAIN;
+    if (Array.isArray(chain) && chain.length) return chain.map(String);
+    return [C.TRANSLATION_MODEL || 'glm-4.7-flash'];
+  }
+
+  // 把上次成功的免费模型排到队首，避免同视频逐句重复撞限流
+  function reorderModels(chain, preferred) {
+    const list = Array.isArray(chain) ? chain.map(String) : [];
+    if (!preferred || list.indexOf(preferred) <= 0) return list;
+    return [preferred].concat(list.filter(function (m) { return m !== preferred; }));
+  }
+
+  function isModelBusyError(err) {
+    return !!(err && err.code === 'rate_limit');
+  }
+
+  function modelChainFailureError(lastErr, triedModels) {
+    const tried = (triedModels || []).slice();
+    const listText = tried.join(' → ');
+    if (lastErr && lastErr.code === 'rate_limit') {
+      return new GlmApiError('rate_limit',
+        '免费翻译模型当前全部限流/繁忙（已依次尝试 ' + listText + '，均返回 429 或持续限流），请稍后再试；本句将跳过，稍后重试或刷新可恢复',
+        { status: 429, retryable: true, rateLimitKind: 'model_busy', detail: lastErr.detail || '', triedModels: tried });
+    }
+    const base = lastErr || new GlmApiError('unknown', '翻译失败：免费模型回退链全部尝试失败', { retryable: true });
+    return new GlmApiError(base.code,
+      base.message + '（已依次尝试免费模型：' + listText + '）',
+      { status: base.status, retryable: base.retryable !== false, detail: base.detail || '', triedModels: tried });
+  }
+
+  // “测试 Key”遇限流/额度 429 时：认证已通过（能拿到 429 说明 Key 本身有效），
+  // 提示应区分“Key 有效但免费模型繁忙”与“Key/额度问题”，并带上回退链尝试结果。
+  function apiKeyTestErrorResponse(err) {
+    if (!err || (err.code !== 'rate_limit' && err.code !== 'quota')) return null;
+    const tried = Array.isArray(err.triedModels) ? err.triedModels.slice() : [];
+    const chainText = tried.length ? '（已依次尝试免费模型 ' + tried.join(' → ') + '，均返回 429）' : '';
+    if (err.code === 'rate_limit') {
+      return {
+        ok: false,
+        keyValid: true,
+        error: {
+          code: 'rate_limit',
+          message: 'Key 有效（认证已通过），但免费翻译模型当前限流/繁忙，请稍后再试' + (chainText || '（未取得回退链结果）'),
+          status: err.status || 429,
+          detail: err.detail || '',
+          triedModels: tried
+        }
+      };
+    }
+    return {
+      ok: false,
+      keyValid: true,
+      error: {
+        code: 'quota',
+        message: 'Key 有效（认证已通过），但智谱账户额度不足或欠费，请前往智谱开放平台检查余额/充值；这与模型限流不同，换模型或重试无效',
+        status: err.status || 429,
+        detail: err.detail || '',
+        triedModels: []
+      }
+    };
+  }
+
   async function translateText(input) {
     const rawKey = String((input && input.apiKey) || '');
     const apiKey = U.normalizeApiKey ? U.normalizeApiKey(rawKey) : rawKey.trim();
     if (!apiKey) throw authError('未填写 GLM API Key，请在扩展 popup 中填写并保存');
-    const model = input.model || C.TRANSLATION_MODEL || 'glm-4.7-flash';
+    const chain = resolveModelChain(input);
     const endpoint = input.endpoint || C.TRANSLATION_ENDPOINT;
-    const requestBody = buildTranslationRequestBody({
-      text: input.text,
-      title: input.title,
-      description: input.description,
-      model: model
-    });
     const timeoutMs = input.timeoutMs || C.TRANSLATE_TIMEOUT_MS || 15000;
-    const result = await withRetries(async function () {
-      return withHardTimeout((async function () {
-        const res = await fetchWithTimeout(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + apiKey
-          },
-          body: JSON.stringify(requestBody)
-        }, timeoutMs, input.fetchImpl);
-        if (!res.ok) {
-          let text = '';
-          try { text = await res.text(); } catch (e) { text = ''; }
-          throw classifyHttpError(res.status, text);
+    const chainTimeoutMs = input.chainTimeoutMs != null ? input.chainTimeoutMs : (C.TRANSLATE_CHAIN_TIMEOUT_MS != null ? C.TRANSLATE_CHAIN_TIMEOUT_MS : 30000);
+    const chainRetryCount = input.chainRetryCount != null ? input.chainRetryCount : (C.MODEL_CHAIN_RETRY_COUNT != null ? C.MODEL_CHAIN_RETRY_COUNT : 2);
+    const chainBaseDelayMs = input.chainBaseDelayMs != null ? input.chainBaseDelayMs : (C.MODEL_CHAIN_BASE_MS != null ? C.MODEL_CHAIN_BASE_MS : 1000);
+    const sleepFn = input.sleepFn || (U.sleep ? U.sleep : function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); });
+
+    const triedModels = [];
+    let lastErr = null;
+
+    async function attemptModel(model) {
+      const requestBody = buildTranslationRequestBody({
+        text: input.text,
+        title: input.title,
+        description: input.description,
+        model: model
+      });
+      return withRetries(async function () {
+        return withHardTimeout((async function () {
+          const res = await fetchWithTimeout(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer ' + apiKey
+            },
+            body: JSON.stringify(requestBody)
+          }, timeoutMs, input.fetchImpl);
+          if (!res.ok) {
+            let text = '';
+            try { text = await res.text(); } catch (e) { text = ''; }
+            throw classifyHttpError(res.status, text);
+          }
+          let json = null;
+          try { json = await res.json(); } catch (e) {
+            throw new GlmApiError('invalid_response', '智谱 API 返回格式异常', { retryable: true });
+          }
+          const translation = parseTranslationResponse(json);
+          if (!translation) throw new GlmApiError('invalid_response', '模型返回空译文', { retryable: true });
+          return translation;
+        })(), timeoutMs, 'GLM 翻译请求');
+      }, {
+        retryCount: input.retryCount,
+        baseDelayMs: input.baseDelayMs,
+        sleepFn: sleepFn,
+        // 模型限流 429 不在同模型上等待重试：直接抛给回退链换下一个免费模型（保住首句 ≤2s）
+        shouldRetry: function (err) { return (!err || err.retryable !== false) && !isModelBusyError(err); },
+        onRetry: input.onRetry
+      });
+    }
+
+    async function runChain() {
+      for (let pass = 0; pass <= chainRetryCount; pass++) {
+        for (let i = 0; i < chain.length; i++) {
+          const model = chain[i];
+          if (triedModels.indexOf(model) < 0) triedModels.push(model);
+          try {
+            const result = await attemptModel(model);
+            if (typeof input.onModelUsed === 'function') {
+              try { input.onModelUsed(model); } catch (e) { /* 诊断回调不影响结果 */ }
+            }
+            return result;
+          } catch (err) {
+            lastErr = err;
+            if (isModelBusyError(err)) continue;                 // 429 模型限流 → 立即换下一个免费模型
+            if (err && err.modelUnavailable) continue;           // 模型不存在/不可用 → 换下一个免费模型
+            if (!err || err.retryable !== false) continue;       // 5xx/超时/网络（同模型重试已用尽）→ 换模型
+            throw err;                                           // 401/403/额度不足/其他参数错误：换模型无意义，直接报错
+          }
         }
-        let json = null;
-        try { json = await res.json(); } catch (e) {
-          throw new GlmApiError('invalid_response', '智谱 API 返回格式异常', { retryable: true });
-        }
-        const translation = parseTranslationResponse(json);
-        if (!translation) throw new GlmApiError('invalid_response', '模型返回空译文', { retryable: true });
-        return translation;
-      })(), timeoutMs, 'GLM 翻译请求');
-    }, {
-      retryCount: input.retryCount,
-      baseDelayMs: input.baseDelayMs,
-      sleepFn: input.sleepFn,
-      onRetry: input.onRetry
-    });
+        // 一整轮全部失败：短暂等待后再整链重试（首轮模型间切换零等待不受影响）
+        if (pass < chainRetryCount) await sleepFn(chainBaseDelayMs * Math.pow(2, pass));
+      }
+      throw modelChainFailureError(lastErr, triedModels);
+    }
+
+    // 整链预算上限：避免病态网络下无限拉长（健康路径只有 1 次请求，仍满足首句 ≤2s）
+    const result = await withHardTimeout(runChain(), chainTimeoutMs, 'GLM 翻译回退链');
     return result;
   }
 
@@ -315,11 +470,17 @@
     trimContext: trimContext,
     buildTranslationMessages: buildTranslationMessages,
     buildTranslationRequestBody: buildTranslationRequestBody,
+    modelSupportsThinkingControl: modelSupportsThinkingControl,
     parseTranslationResponse: parseTranslationResponse,
     classifyHttpError: classifyHttpError,
     fetchWithTimeout: fetchWithTimeout,
     withHardTimeout: withHardTimeout,
     withRetries: withRetries,
+    resolveModelChain: resolveModelChain,
+    reorderModels: reorderModels,
+    isModelBusyError: isModelBusyError,
+    modelChainFailureError: modelChainFailureError,
+    apiKeyTestErrorResponse: apiKeyTestErrorResponse,
     translateText: translateText,
     transcribeAudio: transcribeAudio,
     base64ToUint8Array: base64ToUint8Array,

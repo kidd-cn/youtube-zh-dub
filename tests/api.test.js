@@ -173,7 +173,7 @@ test('translateText retries 429/network twice then succeeds, and stops after 3 f
   calls = 0;
   const alwaysFail = async () => { calls++; throw new TypeError('offline'); };
   await assert.rejects(
-    () => A.translateText({ apiKey: 'k', text: 'Hi', fetchImpl: alwaysFail, baseDelayMs: 0, sleepFn: async () => {} }),
+    () => A.translateText({ apiKey: 'k', text: 'Hi', fetchImpl: alwaysFail, baseDelayMs: 0, sleepFn: async () => {}, models: [C.TRANSLATION_MODEL], chainRetryCount: 0 }),
     (e) => e.code === 'network' && e.retryable === true
   );
   assert.equal(calls, 3);
@@ -199,10 +199,155 @@ test('translateText treats empty model output as retryable invalid_response', as
     return jsonResponse({ choices: [{ message: { content: '   ' } }] });
   };
   await assert.rejects(
-    () => A.translateText({ apiKey: 'k', text: 'Hi', fetchImpl, baseDelayMs: 0, sleepFn: async () => {} }),
+    () => A.translateText({ apiKey: 'k', text: 'Hi', fetchImpl, baseDelayMs: 0, sleepFn: async () => {}, models: [C.TRANSLATION_MODEL], chainRetryCount: 0 }),
     (e) => e.code === 'invalid_response'
   );
   assert.equal(calls, 3);
+});
+
+// ---------------------------------------------------------------------------
+// 免费文本模型回退链（PRD 5.2/8）
+// ---------------------------------------------------------------------------
+test('translateText falls back to the next free model immediately on 429 and reports it via onModelUsed', async () => {
+  const bodies = [];
+  const delays = [];
+  let usedModel = '';
+  const fetchImpl = async (url, opts) => {
+    const model = JSON.parse(opts.body).model;
+    bodies.push(model);
+    if (model === C.TRANSLATION_MODEL_CHAIN[0]) {
+      return textResponse('{"error":{"code":"1302","message":"该模型当前访问量过大，请您稍后再试"}}', 429);
+    }
+    return jsonResponse({ choices: [{ message: { content: '回退成功译文' } }] });
+  };
+  const result = await A.translateText({
+    apiKey: 'k',
+    text: 'Hi',
+    fetchImpl,
+    sleepFn: async (ms) => { delays.push(ms); },
+    onModelUsed: (m) => { usedModel = m; }
+  });
+  assert.equal(result, '回退成功译文');
+  assert.deepEqual(bodies, C.TRANSLATION_MODEL_CHAIN.slice());
+  // 首个模型 429 → 立即换下一个免费模型，零等待
+  assert.deepEqual(delays, []);
+  assert.equal(usedModel, C.TRANSLATION_MODEL_CHAIN[1]);
+});
+
+test('translateText returns a readable aggregate error when all free models stay rate-limited', async () => {
+  const bodies = [];
+  const delays = [];
+  const fetchImpl = async (url, opts) => {
+    bodies.push(JSON.parse(opts.body).model);
+    return textResponse('{"error":{"message":"该模型当前访问量过大，请您稍后再试"}}', 429);
+  };
+  await assert.rejects(
+    () => A.translateText({ apiKey: 'k', text: 'Hi', fetchImpl, sleepFn: async (ms) => { delays.push(ms); } }),
+    (e) => e.code === 'rate_limit' &&
+      e.retryable === true &&
+      e.status === 429 &&
+      /限流|繁忙/.test(e.message) &&
+      C.TRANSLATION_MODEL_CHAIN.every((m) => e.message.includes(m)) &&
+      e.triedModels.length === C.TRANSLATION_MODEL_CHAIN.length
+  );
+  // 2 个免费模型 ×（首轮 + 2 轮整链重试）= 6 次请求；轮间短退避 1s、2s
+  assert.equal(bodies.length, C.TRANSLATION_MODEL_CHAIN.length * 3);
+  assert.deepEqual(delays, [1000, 2000]);
+});
+
+test('401 never triggers model fallback: single request on the first model only', async () => {
+  const models = [];
+  const fetchImpl = async (url, opts) => {
+    models.push(JSON.parse(opts.body).model);
+    return textResponse('{"error":{"message":"invalid token"}}', 401);
+  };
+  await assert.rejects(
+    () => A.translateText({ apiKey: 'bad', text: 'Hi', fetchImpl, sleepFn: async () => {} }),
+    (e) => e.code === 'auth'
+  );
+  assert.deepEqual(models, [C.TRANSLATION_MODEL_CHAIN[0]]);
+});
+
+test('quota-style 429 (余额不足) does not trigger model fallback and maps to a quota error', async () => {
+  const models = [];
+  const fetchImpl = async (url, opts) => {
+    models.push(JSON.parse(opts.body).model);
+    return textResponse('{"error":{"code":"1113","message":"余额不足，请确认账户剩余额度"}}', 429);
+  };
+  await assert.rejects(
+    () => A.translateText({ apiKey: 'k', text: 'Hi', fetchImpl, sleepFn: async () => {} }),
+    (e) => e.code === 'quota' && e.retryable === false && /额度不足|余额/.test(e.message)
+  );
+  assert.deepEqual(models, [C.TRANSLATION_MODEL_CHAIN[0]]);
+});
+
+test('model-not-found (404) falls through to the next free model', async () => {
+  const models = [];
+  const fetchImpl = async (url, opts) => {
+    const model = JSON.parse(opts.body).model;
+    models.push(model);
+    if (model === C.TRANSLATION_MODEL_CHAIN[0]) {
+      return textResponse('{"error":{"code":"1211","message":"模型不存在"}}', 404);
+    }
+    return jsonResponse({ choices: [{ message: { content: '回退成功译文' } }] });
+  };
+  const out = await A.translateText({ apiKey: 'k', text: 'Hi', fetchImpl, sleepFn: async () => {} });
+  assert.equal(out, '回退成功译文');
+  assert.deepEqual(models, C.TRANSLATION_MODEL_CHAIN.slice());
+});
+
+test('classifyHttpError distinguishes model-busy 429 from quota 429', () => {
+  const busy = A.classifyHttpError(429, '{"error":{"code":"1302","message":"该模型当前访问量过大，请您稍后再试"}}');
+  assert.equal(busy.code, 'rate_limit');
+  assert.equal(busy.rateLimitKind, 'model_busy');
+  assert.equal(busy.retryable, true);
+  assert.match(busy.message, /限流|繁忙/);
+  const quota = A.classifyHttpError(429, '{"error":{"code":"1113","message":"余额不足，请确认账户剩余额度"}}');
+  assert.equal(quota.code, 'quota');
+  assert.equal(quota.rateLimitKind, 'quota');
+  assert.equal(quota.retryable, false);
+  assert.match(quota.message, /额度不足|余额/);
+});
+
+test('reorderModels moves the last-working free model to the front and leaves unknown models alone', () => {
+  const chain = C.TRANSLATION_MODEL_CHAIN.slice();
+  assert.deepEqual(A.reorderModels(chain, chain[1]), [chain[1], chain[0]]);
+  assert.deepEqual(A.reorderModels(chain, chain[0]), chain);
+  assert.deepEqual(A.reorderModels(chain, 'glm-4.5-flash'), chain);
+  assert.deepEqual(A.reorderModels(chain, ''), chain);
+});
+
+test('apiKeyTestErrorResponse: 429 reads key-valid with fallback-chain result; quota reads key-valid balance issue; other codes pass through', () => {
+  const chain = C.TRANSLATION_MODEL_CHAIN;
+  const busy = new A.GlmApiError('rate_limit',
+    '免费翻译模型当前全部限流/繁忙（已依次尝试 ' + chain.join(' → ') + '）',
+    { status: 429, retryable: true, rateLimitKind: 'model_busy', triedModels: chain });
+  const busyPayload = A.apiKeyTestErrorResponse(busy);
+  assert.equal(busyPayload.ok, false);
+  assert.equal(busyPayload.keyValid, true);
+  assert.equal(busyPayload.error.code, 'rate_limit');
+  assert.match(busyPayload.error.message, /Key 有效/);
+  assert.match(busyPayload.error.message, /限流|繁忙/);
+  chain.forEach((m) => assert.ok(busyPayload.error.message.includes(m), 'message lists ' + m));
+  assert.deepEqual(busyPayload.error.triedModels, chain);
+
+  const quota = new A.GlmApiError('quota', '智谱账户额度不足或欠费（HTTP 429）', { status: 429, retryable: false, rateLimitKind: 'quota' });
+  const quotaPayload = A.apiKeyTestErrorResponse(quota);
+  assert.equal(quotaPayload.keyValid, true);
+  assert.match(quotaPayload.error.message, /额度不足|欠费/);
+
+  assert.equal(A.apiKeyTestErrorResponse(new A.GlmApiError('auth', '401', { status: 401 })), null);
+  assert.equal(A.apiKeyTestErrorResponse(null), null);
+});
+
+test('reasoning-family models omit the thinking param and the chain stays on verified free text models', () => {
+  const body = A.buildTranslationRequestBody({ text: 'Hi', model: 'glm-z1-flash' });
+  assert.equal(body.thinking, undefined);
+  assert.ok(A.modelSupportsThinkingControl('glm-4.7-flash'));
+  assert.ok(A.modelSupportsThinkingControl('glm-4-flash-250414'));
+  assert.ok(!A.modelSupportsThinkingControl('glm-z1-flash'));
+  // 2026-12-26 官方定价页核对：仅这两个免费文本模型（glm-4.5-flash 已下线并入 4.7-flash，z1 系列已下线）
+  assert.deepEqual(C.TRANSLATION_MODEL_CHAIN, ['glm-4.7-flash', 'glm-4-flash-250414']);
 });
 
 test('base64 helpers round-trip binary data and buildCacheKey normalizes whitespace', () => {
@@ -304,6 +449,8 @@ test('withHardTimeout bounds stalled response bodies and translateText maps stal
       text: 'Hi',
       timeoutMs: 30,
       retryCount: 0,
+      models: [C.TRANSLATION_MODEL],
+      chainRetryCount: 0,
       fetchImpl: stalledBodyFetch
     }),
     (e) => e.code === 'timeout' && e.retryable === true && /超时/.test(e.message)

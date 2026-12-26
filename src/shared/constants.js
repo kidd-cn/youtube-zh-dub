@@ -15,6 +15,23 @@
     TRANSLATION_ENDPOINT: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
     ASR_ENDPOINT: 'https://open.bigmodel.cn/api/paas/v4/audio/transcriptions',
     TRANSLATION_MODEL: 'glm-4.7-flash',
+    // 免费文本模型回退链（按优先级）。2026-12-26 依据官方定价页核对：
+    // https://docs.bigmodel.cn/cn/guide/start/pricing.md 中标记“免费”的文本模型仅两个：
+    //   1. glm-4.7-flash（200K 上下文，免费）
+    //   2. glm-4-flash-250414（128K 上下文，长期免费）
+    // 不加入链内的免费/曾免费模型（避免撞同一后端或报“模型不存在”）：
+    //   - glm-4.5-flash：2026-01-30 起下线，请求自动路由到 glm-4.7-flash，无法起到回退作用；
+    //   - glm-z1-flash：GLM-Z1 系列已下线；
+    //   - glm-4.6v-flash / glm-4v-flash：免费但为视觉理解模型，非文本模型，不用于本回退链。
+    // 全程仅使用免费模型，不自动切换付费模型或付费档位。
+    TRANSLATION_MODEL_CHAIN: ['glm-4.7-flash', 'glm-4-flash-250414'],
+    // 推理模型（z1 系列）内置深度思考，不接受 thinking 关闭参数
+    THINKING_UNSUPPORTED_MODEL_PREFIXES: ['glm-z1'],
+    // 回退链节奏：首轮内 429 立即切换下一免费模型（不等待，保住首句 ≤2s）；
+    // 一轮全部失败后短暂等待再整链重试 MODEL_CHAIN_RETRY_COUNT 轮；仍失败给出可读错误并跳过该句。
+    MODEL_CHAIN_RETRY_COUNT: 2,
+    MODEL_CHAIN_BASE_MS: 1000,
+    TRANSLATE_CHAIN_TIMEOUT_MS: 30000,
     ASR_MODEL: 'glm-asr-2512',
 
     YOUTUBE_PLAYER_ENDPOINT: 'https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',

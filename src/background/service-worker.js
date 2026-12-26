@@ -150,12 +150,29 @@ function getAsrQueue(tabId) {
 }
 
 function serializeError(err) {
-  return {
+  const out = {
     code: (err && err.code) || 'error',
     message: (err && err.message) || String(err),
     status: (err && err.status) || 0,
     detail: (err && err.detail) || ''
   };
+  if (err && err.rateLimitKind) out.rateLimitKind = err.rateLimitKind;
+  if (err && Array.isArray(err.triedModels) && err.triedModels.length) out.triedModels = err.triedModels.slice();
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 免费模型回退链（PRD 5.2/8）：按视频记住上一个成功的免费模型，
+// 该视频后续句子直接从它开始，避免逐句重复撞限流模型。
+// ---------------------------------------------------------------------------
+const preferredModelByVideo = new Map(); // videoId -> 上次翻译成功的免费模型
+
+function modelChainForVideo(videoId) {
+  const base = (C.TRANSLATION_MODEL_CHAIN && C.TRANSLATION_MODEL_CHAIN.length)
+    ? C.TRANSLATION_MODEL_CHAIN.slice()
+    : [C.TRANSLATION_MODEL];
+  const preferred = videoId != null ? preferredModelByVideo.get(videoId) : null;
+  return U.reorderModels ? U.reorderModels(base, preferred) : base;
 }
 
 function sendToTab(tabId, message) {
@@ -321,11 +338,17 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         console.warn('[YTZH] cache read failed', e);
       }
       const settings = await U.getSettings();
+      let usedModel = '';
       const translation = await U.translateText({
         apiKey: settings.apiKey,
         text: message.text,
         title: message.title,
-        description: message.description
+        description: message.description,
+        models: modelChainForVideo(videoId),
+        onModelUsed: function (model) {
+          usedModel = model;
+          preferredModelByVideo.set(videoId, model);
+        }
       });
       try {
         await cachePut({
@@ -338,7 +361,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       } catch (e) {
         console.warn('[YTZH] cache write failed', e);
       }
-      return { ok: true, translation: translation, cached: false };
+      return { ok: true, translation: translation, cached: false, model: usedModel };
     });
   }
 
@@ -363,17 +386,26 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         const err = U.authError('未填写 GLM API Key，请在扩展 popup 中填写并保存');
         return { ok: false, error: serializeError(err) };
       }
-      // Single short attempt: the test must answer well before Chrome's MV3 service worker
-      // idle timeout, so a slow network yields a readable timeout instead of a closed port.
+      // Short bounded test: per-model no retries, single pass over the free-model chain,
+      // whole chain capped at TEST_API_KEY_TIMEOUT_MS so the test answers well before
+      // Chrome's MV3 service worker idle timeout even when every model is rate-limited.
       const translation = await U.translateText({
         apiKey: settings.apiKey,
         text: 'Hello, this is a connection test.',
         title: 'API Key connection test',
         description: '',
+        models: (C.TRANSLATION_MODEL_CHAIN || [C.TRANSLATION_MODEL]).slice(),
         timeoutMs: C.TEST_API_KEY_TIMEOUT_MS || 15000,
-        retryCount: 0
+        chainTimeoutMs: C.TEST_API_KEY_TIMEOUT_MS || 15000,
+        retryCount: 0,
+        chainRetryCount: 0
       });
       return { ok: true, translation: translation };
+    }, function (err) {
+      // 429 = Key 认证已通过但免费模型限流/繁忙（或额度问题）：提示 Key 有效并带上回退链结果
+      const payload = U.apiKeyTestErrorResponse ? U.apiKeyTestErrorResponse(err) : null;
+      if (payload) return payload;
+      return { ok: false, error: serializeError(err) };
     });
   }
 

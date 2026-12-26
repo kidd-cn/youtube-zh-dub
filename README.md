@@ -8,7 +8,7 @@
 ## 功能（M1）
 
 - **字幕主路径**：通过 YouTube IOS InnerTube `player` 接口获取元数据与字幕轨道，优先英文人工字幕，其次英文自动字幕；支持旧版 XML、srv3、JSON3 解析；无英文字幕时按设置走 ASR 备用或提示“该视频不支持”。
-- **整句翻译与口播**：把相邻字幕合并为完整句子/语义单元并保留时间戳；以视频标题 + 简介前约 600 字为上下文，调用智谱 `glm-4.7-flash`（关闭 thinking）翻译为口语化中文。
+- **整句翻译与口播**：把相邻字幕合并为完整句子/语义单元并保留时间戳；以视频标题 + 简介前约 600 字为上下文，调用智谱免费文本模型（关闭 thinking）翻译为口语化中文。**免费模型回退链**：优先 `glm-4.7-flash`，遇 429 限流/5xx/超时/模型不可用立即（零等待）换下一个免费模型 `glm-4-flash-250414`；一轮全部失败后短退避再整链重试 2 轮；仍失败给出可读错误并跳过该句，不打断播放。全程只用免费模型，不自动切换付费模型；每个视频记住上次成功的模型，后续句子直接从它开始，避免逐句撞限流。
 - **同步排播**：整句朗读；语速自适应且最高约 1.3x；句子过时或滞后超过约 2.5s 时丢弃并重同步；播放器暂停/继续、拖动、倍速、切回原声、广告、连播切换均联动。
 - **TTS**：M1 使用浏览器内置 `speechSynthesis` 在 offscreen document 中播放，按中文音色与基础语速设置；`TTSProvider` 抽象已预留 M2 Edge TTS 扩展点。
 - **ASR 备用**：无英文字幕且设置开启时，`tabCapture` 捕获标签页音频，16kHz/16-bit WAV 按“最短 3s、最长 10s、≥600ms 静音切段”分段，送智谱 `glm-asr-2512`（`/audio/transcriptions`）识别，再走同一翻译/TTS/排播链路。
@@ -36,7 +36,7 @@
 
 - **开启中文配音**：点击播放器控制栏灰色的“译”按钮，或在 popup 打开“中文配音总开关”。首次成功开启后会记住偏好；之后打开英文视频会自动开启。**如果刷新页面后按钮已经变成转圈或“中”，说明已在自动准备/配音中，此时不要再点按钮**（再点会切回原声）；只有灰色“译”才需要点击。
 - **切回原声**：再次点击控制栏按钮，或在 popup 打开“切回原声”。手动切回后保持原声，直到再次点回中文配音。
-- **Key 保存与诊断**：popup 的“已保存 Key”状态直接来自 `chrome.storage.local` 回读，并同时显示当前页面是否已读取到 Key；下方还会显示“后台服务：已就绪 · vX.Y.Z”并校验 popup 与 service worker 版本一致。若显示“后台服务未就绪/版本不一致”，请在 `chrome://extensions/` 点击“重新加载”本扩展（只刷新页面不够）。保存或修改后 content script 会立刻从存储重新读取（无需刷新，页面未响应时再刷新）。错误记录会显示错误码、HTTP 状态与智谱返回的详情；“测试 Key”会真实发送一次 15 秒超时的极短翻译请求，并映射 401/403/404/429/网络失败/超时等可读错误。
+- **Key 保存与诊断**：popup 的“已保存 Key”状态直接来自 `chrome.storage.local` 回读，并同时显示当前页面是否已读取到 Key；下方还会显示“后台服务：已就绪 · vX.Y.Z”并校验 popup 与 service worker 版本一致。若显示“后台服务未就绪/版本不一致”，请在 `chrome://extensions/` 点击“重新加载”本扩展（只刷新页面不够）。保存或修改后 content script 会立刻从存储重新读取（无需刷新，页面未响应时再刷新）。错误记录会显示错误码、HTTP 状态与智谱返回的详情；“测试 Key”会依次尝试免费模型回退链（整体 15 秒上限），并区分两类 429：**模型限流/繁忙**（提示“Key 有效，但免费翻译模型当前限流/繁忙”，附已尝试的回退链结果）与**额度不足/欠费**（提示 Key 有效但需充值）；401/403 则提示检查 Key。
 - **字幕模式**：按钮转圈表示正在抓取字幕后首句翻译/合成；第一句开始播放后按钮变亮。popup 显示“字幕 · 人工 / 字幕 · 自动”、当前中文句子及英文原文。
 - **ASR 备用**：无英文字幕时自动尝试捕获标签页音频。由于 Chrome `activeTab` 限制，自动捕获可能被拒绝；此时控制栏感叹号、popup 出现“启用 ASR 备用”按钮。点击扩展图标打开 popup 后点该按钮即可授权（每次需要授权的页面按提示操作）。
 - **设置**：popup 中可设置中文音色（列出系统可用中文语音）、基础语速（0.5x–1.3x）、ASR 备用开关、清空翻译缓存。
@@ -54,7 +54,7 @@ src/shared/util.js                纯工具：实体解码、清洗译文、时�
 src/shared/settings.js            chrome.storage.local 设置读写与变更监听
 src/shared/captions.js            字幕 XML/srv3/JSON3 解析、清洗、整句合并、语言/轨道选择
 src/shared/scheduler.js           确定性排播器（语速自适应、丢句、重同步、暂停/拖动/广告/手动原声）
-src/shared/api.js                 智谱翻译/ASR 客户端、提示词、重试（2 次）、错误分类
+src/shared/api.js                 智谱翻译/ASR 客户端、提示词、免费模型回退链、重试/退避、错误分类（区分模型限流与额度）
 src/shared/asr.js                 PCM16 WAV 编码与 VAD 分段（3s/10s/600ms）
 src/shared/tts.js                 TTSProvider 抽象 + BrowserSpeechTTS
 src/background/service-worker.js  翻译/ASR 请求、IndexedDB 缓存、offscreen 生命周期、消息路由、ASR 队列
@@ -64,20 +64,20 @@ src/popup/popup.{html,css,js}     扩展 popup UI
 scripts/verify-youtube-captions.js 真实 YouTube 字幕抓取验证脚本
 scripts/verify-chrome-tts.js      Chrome speechSynthesis 无头探测脚本
 scripts/verify-extension-messaging.js Headless Chrome 扩展消息链路验证（PING + TEST_API_KEY 成功/失败）
-tests/*.test.js                   Node 内置 test runner 单元测试（66 个用例）
+tests/*.test.js                   Node 内置 test runner 单元测试（75 个用例）
 tests/fixtures/                   字幕与翻译响应 fixture
 ```
 
 ### 关键数据流
 
-1. **字幕模式**：content script 调 IOS InnerTube 获取标题/简介/字幕轨道 → 选择英文人工优先、其次自动 → 拉取字幕（默认 XML，失败回退 `fmt=json3`）→ 解析并合并为整句单元 → 排播器驱动，当前句与预取窗口经 service worker 翻译（IndexedDB 缓存 + 重试 2 次）→ content 通过 service worker 把 TTS 请求发给 offscreen `speechSynthesis` → 播放事件回传 content → 更新状态/静音原视频/按钮。
+1. **字幕模式**：content script 调 IOS InnerTube 获取标题/简介/字幕轨道 → 选择英文人工优先、其次自动 → 拉取字幕（默认 XML，失败回退 `fmt=json3`）→ 解析并合并为整句单元 → 排播器驱动，当前句与预取窗口经 service worker 翻译（IndexedDB 缓存 + 免费模型回退链：429 立即换下一免费模型，整链失败短退避重试 2 轮）→ content 通过 service worker 把 TTS 请求发给 offscreen `speechSynthesis` → 播放事件回传 content → 更新状态/静音原视频/按钮。
 2. **ASR 备用**：content 请求 service worker 启动捕获 → `chrome.tabCapture.getMediaStreamId`（需要 activeTab 手势时由 popup 获取并转发 `streamId`）→ offscreen `getUserMedia` 捕获标签页音频 → AudioContext + ScriptProcessor 重采样/分段 WAV → service worker 顺序调用 `/audio/transcriptions` → 识别文本回传 content → 追加排播单元 → 走同一翻译/TTS 链路。
 3. **原声静音与恢复**：字幕模式在首句 TTS `start` 后静音 `<video>`，暂停/出错/手动切原声/广告/关闭时恢复原声；ASR 模式保持 `<video>` 未静音以便捕获，由 tabCapture 接管标签页音频输出。
 
 ## 测试与验证
 
 ```bash
-# 1) 单元测试（66 个用例：字幕解析/合并、翻译 API 与重试/超时、ASR WAV/分段、TTS、排播、30 分钟长跑、20 次暂停/拖动/切原声循环、设置、API Key 清洗/脱敏）
+# 1) 单元测试（75 个用例：字幕解析/合并、翻译 API 与免费模型回退链/重试/超时、ASR WAV/分段、TTS、排播、30 分钟长跑、20 次暂停/拖动/切原声循环、设置、API Key 清洗/脱敏）
 npm test
 
 # 2) 真实网络验证：IOS InnerTube 元数据 + 英文人工/自动字幕 XML/JSON3 可抓取（5 个样本视频）
@@ -113,11 +113,11 @@ npm run verify:messaging
    - 无英文字幕视频 + ASR 关：控制栏感叹号，popup 提示“该视频不支持”。
 7. **错误与降级（§8）**：
    - Key 未填或 401：控制栏感叹号，popup 提示填写/检查 Key。先看 popup “已保存 Key”是“是/否”以及“当前页面已读取”，并确认“后台服务：已就绪 · vX.Y.Z”与界面版本一致；点“测试 Key”应显示通过，或显示带 `code`、`HTTP 状态`、智谱详情的失败原因（401/403/404/429/网络失败/15 秒超时）。如果看到“扩展后台服务未响应（code=messaging）”，通常表示扩展代码更新后 service worker 未重载或浏览器休眠了后台，请到 `chrome://extensions/` 重新加载扩展并刷新页面。填入有效 Key 保存后当前页面会自动继续；若刷新后按钮已是转圈/“中”，不要再次点击，否则会切回原声。
-   - 网络失败/限流：自动重试 2 次后跳过该句并写入 popup 错误记录，不中断整条播放。
+   - 网络失败/限流：429 优先零等待切换下一个免费模型（`glm-4.7-flash` → `glm-4-flash-250414`），5xx/超时/模型不可用同样换模型重试；整链失败后短退避再重试 2 轮；仍失败跳过该句并写入 popup 错误记录（错误信息含已尝试的模型链），不中断整条播放。错误提示区分“模型限流/繁忙（稍后再试）”与“额度不足/Key 问题”。
    - TTS 失败：不静默卡住，界面提示，可点击“切回原声”或控制栏按钮回到原声。
    - 字幕抓取失败：按无字幕处理，走 ASR 备用或提示不支持。
    - popup“清空缓存”：清空后缓存计数归零；重新播放会重新请求翻译。
-8. **费用（§9.6）**：纯字幕模式只调用 `glm-4.7-flash`（免费），费用 0 元；ASR 备用按智谱控制台实际用量核对（PRD 估计约 ≤ 0.3 元/20 分钟视频，1 块钱约可覆盖 66 分钟视频），连续送 ASR 会按分段产生调用费用。
+8. **费用（§9.6）**：纯字幕模式只调用免费文本模型回退链（`glm-4.7-flash` / `glm-4-flash-250414`，均免费），费用 0 元；ASR 备用按智谱控制台实际用量核对（PRD 估计约 ≤ 0.3 元/20 分钟视频，1 块钱约可覆盖 66 分钟视频），连续送 ASR 会按分段产生调用费用。
 9. **环境（§9.7）**：记录 macOS 版本与 Chrome 稳定版版本；确认控制栏按钮、popup、背景标签、真实有声输出正常。
 
 ## 已知限制与风险
