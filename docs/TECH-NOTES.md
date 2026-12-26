@@ -92,3 +92,39 @@
 - 翻译：`POST https://open.bigmodel.cn/api/paas/v4/chat/completions`，免费文本模型回退链 `glm-4.7-flash` → `glm-4-flash-250414`（2026-12-26 依据官方定价页 `docs.bigmodel.cn/cn/guide/start/pricing.md` 核对：免费文本模型仅此两个；`glm-4.5-flash` 已于 2026-01-30 下线并入 `glm-4.7-flash`，GLM-Z1 系列已下线，均不加入链），OpenAI 兼容 `messages`；GLM-4.7 系列默认开启 Thinking，为降低首句延迟请求里显式带 `"thinking": {"type": "disabled"}`（z1 等内置思考的模型不带该参数）。429 区分模型限流（`code=rate_limit`，换下一免费模型）与额度不足（`code=quota`，不换模型）；service worker 按视频记住上次成功的模型。
 - ASR：`glm-asr-2512`（见上）；也支持 `file_base64` 字段，但实现走 multipart `file`（Blob/File）以匹配文档示例。
 - 所有请求仅直连 `https://open.bigmodel.cn`；API Key 只放 `chrome.storage.local`，后台 service worker 读取，不注入页面 DOM。
+
+## 6. Edge TTS（M2 默认音源）
+
+### 6.1 实测结论（2026-12-26，本机真实网络）
+
+1. **可用端点是 `speech.platform.bing.com`，不是 `api.msedgeservices.com`**：
+   - WSS 合成：`wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4&Sec-MS-GEC=<v2 令牌>&Sec-MS-GEC-Version=2-143.0.3650.75` → **101 握手成功**。实测**任意 `Origin` 都被接受**（含任意 `chrome-extension://<id>` 与无 Origin），也**不需要任何 Cookie**（无需 muid）。这意味着 Chrome 扩展 offscreen document 用自己的 `chrome-extension://` Origin 直连即可。
+   - `wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1` → **403 Forbidden**（三种 Origin 均拒）；`https://api.msedgeservices.com/tts/cognitiveservices/voices/list` → **403**。该域名当前不可用，实现中仅作主端点失败后的备用尝试。
+   - 音色列表：`https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=...&Sec-MS-GEC=...&Sec-MS-GEC-Version=...` → **200**，共 **309 个音色，其中中文 14 个**：zh-CN 标准 6（晓晓/晓伊/云健/云希/云夏/云扬）+ 方言 2（东北话晓北 `zh-CN-liaoning`、陕西话晓妮 `zh-CN-shaanxi`）+ zh-TW 3（曉臻/曉雨/雲哲）+ zh-HK 粤语 3（曉佳/曉曼/雲龍）。默认音色晓晓 `zh-CN-XiaoxiaoNeural` 在列。
+2. **Sec-MS-GEC 现在是 v2 算法，v1 已被服务端拒绝（WSS 握手 403）**。v2 令牌格式为 `<16 位大写 HEX>-<64 位大写 HEX>`，由两部分组成：
+   - 输入串 `str = "{ticks}{TrustedClientToken}"`，其中 `ticks = ((unix 秒 + 11644473600) - ((unix 秒 + 11644473600) % 300)) * 1e7`（注意是先 `%300` 向下取整到 5 分钟窗口、再乘 1e7；乘法与格式化使用 IEEE double，与参考实现逐位一致——ticks 约 1.3e17，超出 double 53 位精确整数范围，但 Python/JS 舍入行为相同）。
+   - 第一段为对 `str` 的 **CS64** 自定义摘要（由 SHA-256 摘要派生两个奇数 key 后按 14 组系数迭代），第二段为对 `str` 的 **修改版 SHA-256**：初始状态不是标准 IV，而是由"虚拟首块"（14 个零字 + 首 7 字节拆成两个字）经 **第 14 轮常量被替换为 0xC9DC06A7 的 64 轮压缩（且从第 14 轮开始跑，跳过前 14 轮）** 得到的中间态；消息块部分则与标准 SHA-256 完全一致。`Sec-MS-GEC-Version = "2-143.0.3650.75"`（前缀是 **`2-`**）。
+   - 本仓库 `src/shared/edge-tts.js` 的 `generateSecMsGec()` 为该算法的 JS 移植，**与参考 edge-tts 客户端（drm.py）在 5 组时间戳（含 0、1e9、5e9、窗口边界小数）上输出逐字节一致**；并用它实测完成了真实合成。`Sec-MS-GEC` 令牌不需要每句不同，同一 5 分钟窗口内恒定。
+3. **协议消息格式**（与参考客户端一致）：
+   - 连接后先发 `X-Timestamp:<RFC2616 风格日期>\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{...outputFormat:"audio-24khz-48kbitrate-mono-mp3"...}`，再发 `X-RequestId:<32hex>\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:<日期>Z\r\nPath:ssml\r\n\r\n<speak ...><voice name='...'><prosody pitch='+0Hz' rate='+X%' volume='+0%'>文本</prosody></voice></speak>`。**ssml 消息的 X-Timestamp 带尾缀 `Z`（微软端兼容怪癖，保留）**；语速映射 `rate='+((speed-1)*100)%'`（正值带 `+`），仓库实现钳制在 0.5–1.3x。
+   - 响应为文本帧（`Path:turn.start` / `Path:audio.metadata` / `Path:turn.end`）+ 二进制帧；二进制帧布局为 `[2 字节大端头长][头文本（含 Path:audio）][MP3 裸流分块]`；收到 `Path:turn.end` 表示本句合成结束。
+   - 实测样本「大家好，欢迎收看本期节目。」（14 字）：**18864 字节 MP3 ≈ 3.1 秒音频（48kbps CBR）**，**首包（第一个 audio 分块）延迟 ≈1.3–1.4 秒**，合成总耗时 ≈1.5 秒（约为实时语速的 2 倍）。复现脚本：`node scripts/verify-edge-tts.js`。
+4. **Node 内置 (undici) WebSocket 会被端点拒绝**（握手 403/1006，缺 Edge 风格握手头）；Chrome 扩展页面用的是浏览器自身 WebSocket（自带 Chrome UA + `chrome-extension://` Origin），实测该组合被接受。`scripts/verify-edge-tts.js` 在 Node 侧注入了一个最小 raw-TLS WebSocket 客户端（还原被接受的握手头）来完成验证，扩展运行时代码不依赖它。
+
+### 6.2 实现方案（M2）
+
+- **抽象**：`src/shared/edge-tts.js` 新增 `EdgeSpeechTTS`（实现与 `BrowserSpeechTTS` 相同的 `speak/pause/resume/cancel/getVoices` 接口）；`src/shared/tts.js` 新增 `DualTTSProvider`，offscreen document 通过它把两者组合成"默认 Edge + 失败回退内置"的单一 provider。content script 的排播逻辑不变（仍只发 TTS_SPEAK/PAUSE/RESUME/CANCEL，另新增 TTS_PREFETCH 用于预合成）。
+- **重要平台事实：offscreen document 没有 `chrome.storage` API**（实测 `chrome.storage.local` 不可用，会抛"chrome.storage.local 不可用"；offscreen 只有受限的 chrome.* API 面）。因此 TTS 相关设置（音源/音色）不能在 offscreen 里直接读取：**service worker 监听 `chrome.storage.onChanged` 并把变更推送给 offscreen（`OFFSCREEN_APPLY_TTS_SETTINGS`），offscreen 启动时用 `OFFSCREEN_GET_SETTINGS` 向 SW 拉一次**。offscreen.html 因此不加载 settings.js。
+- **降级规则（PRD §8，owner 已确认）**：
+  - 任一句 Edge 失败（连接失败/连接与首包超时/协议错误/限流）→ 该句**立即**用浏览器内置念同一句，不阻塞播放；事件 id 不变，调度器无感知。
+  - **音频开始前**的失败（含首包 >3s）→ 置 `edgeDown` 粘性标记：后续句子直接走内置，直到用户在 popup 手动切回 Edge（或重载扩展/刷新页面使 offscreen 重建）。popup 显示最近一次回退原因。
+  - **音频开始后**的失败（流中断）→ 仅该句回退，下一句继续尝试 Edge。
+  - 音源偏好存 `chrome.storage.local`（`ttsProvider: 'edge'|'browser'`，默认 edge；`edgeVoiceName` 默认晓晓）；手动切换即持久化。
+- **播放**：offscreen `<audio>` + **MediaSource 流式播放**（`audio/mpeg` SourceBuffer，逐块 append，`turn.end` 时 `endOfStream`），首包到达即开播，长句无需等整段合成；MSE 不可用时退回整段 Blob 播放。pause/resume/cancel 映射到 audio 元素；自身 cancel 引发的媒体错误被忽略（与 M1 speechSynthesis 忽略 interrupted 同理）。
+- **预合成**：content script 在当前句开播后，把下一句就绪译文按调度器将采用的语速（`computeEffectiveRate` 同参计算）发 `TTS_PREFETCH`；offscreen 的 Edge provider 后台合成完整 MP3 存内存 LRU（键 = 文本+音色+语速，上限 4 条，**不落盘**）。命中缓存的句子直接播放，不再建 WSS 连接。seek/cancel/切换音源/切换 provider 均清空预合成缓存。
+- **音色列表**：offscreen 从 bing 端点动态拉取全量并解析为 `{name, locale, localeLabel（中文）, genderLabel, displayName（晓晓等）}`；成功结果缓存（内存 1h + `chrome.storage.local` 7 天）；失败时依次退级 storage 缓存 → **内置静态清单**（上述 14 个音色的完整元数据，2026-12-26 从线上抓取固化）。popup 按语种分组展示，每个音色带"试听"按钮（`TTS_PREVIEW`：打断当前句、播样例句、样例结束后对被打断的句补发 `end` 事件让调度器干净续播）。
+- **已知限制与风险**：
+  - 非官方免费接口，微软可能随时收紧（历史上已发生 v1→v2 换token 算法）；任何失败都静默回退内置语音，不阻塞看视频，但自然音色会失效，需更新版本修复。
+  - 本机时钟偏差大会导致 403（令牌按 5 分钟窗口计算）；未实现自动时钟纠偏（参考客户端有），此时表现为 Edge 不可用并回退内置。
+  - 合成音频仅存内存预合成 LRU，**从不持久化**；音色**列表**（公开元数据）持久化在 `chrome.storage.local` 以便 popup 秒开。
+  - offscreen 同时只有一条活动朗读 + 一条预合成会话，单视频单人使用假设与 M1 相同。

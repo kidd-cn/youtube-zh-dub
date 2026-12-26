@@ -592,6 +592,31 @@
         setFatalError('tts', 'TTS 启动失败：' + ((err && err.message) || '未知错误') + '，可点击“切回原声”');
       }
     });
+    // M2 预合成：当前句开播后，把下一句就绪的译文按调度器将采用的语速发给 offscreen
+    // 预先合成（仅 Edge TTS 生效；seek/cancel/切换音源时 offscreen 会丢弃过期预合成）。
+    sendNextSentencePrefetch(unit);
+  }
+
+  function sendNextSentencePrefetch(unit) {
+    if (!scheduler || !Array.isArray(scheduler.units)) return;
+    let next = null;
+    for (let i = unit.index + 1; i < scheduler.units.length; i++) {
+      const u = scheduler.units[i];
+      if (u && u.status === 'ready' && u.translation) { next = u; break; }
+    }
+    if (!next || !next.translation) return;
+    const rate = Y.computeEffectiveRate ? Y.computeEffectiveRate({
+      baseRate: scheduler.baseRate,
+      playbackRate: scheduler.playbackRate,
+      translation: next.translation,
+      slotDurationSec: Math.max(0.3, next.end - next.start)
+    }) : (settings.baseRate || 1);
+    bgSend({
+      type: M.TTS_PREFETCH,
+      text: next.translation,
+      rate: rate,
+      voiceName: settings.edgeVoiceName || ''
+    }).then(function () {});
   }
 
   function handleSchedulerStop(reason) {

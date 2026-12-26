@@ -510,3 +510,58 @@ h1 {
   font-size: 10.5px;
   padding: 0 3px 2px;
 }
+
+/* --- M2: provider selection & Edge voice list --- */
+.provider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.provider-row .radio {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.provider-row .radio input[type="radio"] {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
+.provider-inline {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.provider-status {
+  margin-top: 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input-bg);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.provider-status.warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+#select-edge-voice optgroup {
+  font-weight: 600;
+  color: var(--text);
+}
+
+#select-edge-voice option {
+  font-weight: 400;
+  color: var(--text);
+}

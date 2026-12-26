@@ -1,6 +1,8 @@
 /*
  * Offscreen document (loaded by the service worker):
- *  - Owns speechSynthesis via the TTSProvider abstraction (M2 can swap in Edge TTS here).
+ *  - Owns TTS playback via the provider abstraction: M2 default is Edge TTS (natural
+ *    voices, MP3 via WebSocket, played through <audio> in this document) with automatic
+ *    per-sentence fallback to browser SpeechSynthesis (DualTTSProvider).
  *  - Owns tab audio capture + PCM16 WAV segmentation for the ASR fallback.
  *
  * TTS lives here (not in the content script) so tabCapture in ASR mode does not re-capture
@@ -13,24 +15,73 @@
   const ASR = Y.ASR;
 
   // ---------------------------------------------------------------------------
-  // TTS provider (browser SpeechSynthesis for M1)
+  // TTS: Edge TTS (default) + browser SpeechSynthesis fallback behind DualTTSProvider
   // ---------------------------------------------------------------------------
   let currentTtsTabId = null;
 
-  const tts = new Y.BrowserSpeechTTS({
-    onEvent: function (ev) {
-      const msg = {
-        type: M.OFFSCREEN_TTS_EVENT,
-        tabId: currentTtsTabId,
-        id: ev.id,
-        event: ev.event,
-        error: ev.error || null
-      };
-      try {
-        chrome.runtime.sendMessage(msg, function () { void chrome.runtime.lastError; });
-      } catch (e) { /* extension shutting down */ }
-    }
+  function sendTtsEvent(ev) {
+    const msg = {
+      type: M.OFFSCREEN_TTS_EVENT,
+      tabId: currentTtsTabId,
+      id: ev.id,
+      event: ev.event,
+      error: ev.error || null
+    };
+    try {
+      chrome.runtime.sendMessage(msg, function () { void chrome.runtime.lastError; });
+    } catch (e) { /* extension shutting down */ }
+  }
+
+  const browserTts = new Y.BrowserSpeechTTS({
+    onEvent: function (ev) { dual._handleBrowserEvent(ev); }
   });
+
+  const edgeTts = new Y.EdgeSpeechTTS({
+    onEvent: function (ev) { dual._handleEdgeEvent(ev); }
+  });
+
+  const dual = new Y.DualTTSProvider({
+    edge: edgeTts,
+    browser: browserTts,
+    preferred: 'edge',
+    onEvent: sendTtsEvent,
+    onState: function () { /* provider state is pulled via OFFSCREEN_GET_PROVIDER_STATE */ }
+  });
+
+  let ttsSettings = { ttsProvider: 'edge', edgeVoiceName: '', voiceName: '' };
+  let lastAppliedProvider = null;
+
+  // Offscreen documents have no chrome.storage: the service worker pushes TTS settings on
+  // change (OFFSCREEN_APPLY_TTS_SETTINGS) and answers the boot-time OFFSCREEN_GET_SETTINGS.
+  function applyTtsSettings(payload) {
+    const src = payload && typeof payload === 'object' ? payload : {};
+    const prevProvider = ttsSettings.ttsProvider;
+    ttsSettings = {
+      ttsProvider: src.ttsProvider === 'browser' ? 'browser' : 'edge',
+      edgeVoiceName: typeof src.edgeVoiceName === 'string' ? src.edgeVoiceName : '',
+      voiceName: typeof src.voiceName === 'string' ? src.voiceName : ''
+    };
+    if (ttsSettings.edgeVoiceName) edgeTts.setDefaultVoice(ttsSettings.edgeVoiceName);
+    // Only react to an actual provider change so unrelated settings writes do not clear
+    // the sticky "Edge down" state (PRD §8: stays on browser until the user manually
+    // switches back). A real provider switch invalidates in-flight prefetch.
+    if (ttsSettings.ttsProvider !== lastAppliedProvider) {
+      const isFirstApply = lastAppliedProvider === null;
+      lastAppliedProvider = ttsSettings.ttsProvider;
+      if (!isFirstApply || prevProvider !== ttsSettings.ttsProvider) edgeTts.clearPrefetch();
+      dual.setPreferred(ttsSettings.ttsProvider);
+    } else {
+      dual.setEdgeVoice(ttsSettings.edgeVoiceName);
+    }
+  }
+
+  // Boot: pull current TTS settings from the service worker.
+  try {
+    chrome.runtime.sendMessage({ type: M.OFFSCREEN_GET_SETTINGS }, function (resp) {
+      void chrome.runtime.lastError;
+      if (resp && resp.ok && resp.settings) applyTtsSettings(resp.settings);
+    });
+  } catch (e) { /* extension shutting down */ }
 
   // ---------------------------------------------------------------------------
   // Tab capture for ASR fallback
@@ -223,11 +274,12 @@
     if (type === M.OFFSCREEN_TTS_SPEAK) {
       currentTtsTabId = msg.tabId != null ? msg.tabId : null;
       try {
-        tts.speak({
+        dual.speak({
           id: msg.id,
           text: msg.text,
           rate: msg.rate,
-          voiceName: msg.voiceName || ''
+          voiceName: msg.voiceName || ttsSettings.voiceName || '',
+          edgeVoiceName: ttsSettings.edgeVoiceName || ''
         });
         sendResponse({ ok: true });
       } catch (e) {
@@ -237,19 +289,19 @@
     }
 
     if (type === M.OFFSCREEN_TTS_PAUSE) {
-      tts.pause();
+      dual.pause();
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_RESUME) {
-      tts.resume();
+      dual.resume();
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_CANCEL) {
-      tts.cancel();
+      dual.cancel();
       sendResponse({ ok: true });
       return false;
     }
@@ -257,13 +309,85 @@
     if (type === M.OFFSCREEN_GET_VOICES) {
       (async function () {
         try {
-          const voices = await tts.getVoices();
+          const voices = await browserTts.getVoices();
           sendResponse({ ok: true, voices: voices });
         } catch (e) {
           sendResponse({ ok: false, voices: [], error: (e && e.message) || String(e) });
         }
       })();
       return true;
+    }
+
+    if (type === M.OFFSCREEN_TTS_PREFETCH) {
+      currentTtsTabId = msg.tabId != null ? msg.tabId : null;
+      try {
+        edgeTts.prefetch({
+          text: msg.text,
+          rate: msg.rate,
+          voiceName: msg.voiceName || ttsSettings.edgeVoiceName || ''
+        }).catch(function () { /* prefetch is best-effort; speak falls back to live synth */ });
+        sendResponse({ ok: true });
+      } catch (e) {
+        sendResponse({ ok: false, error: (e && e.message) || String(e) });
+      }
+      return false;
+    }
+
+    if (type === M.OFFSCREEN_GET_EDGE_VOICES) {
+      (async function () {
+        try {
+          const res = await edgeTts.getEdgeVoices({ allowFetch: msg.allowFetch !== false });
+          sendResponse({
+            ok: true,
+            voices: res.voices,
+            source: res.source,
+            fetchedAt: res.fetchedAt || null,
+            error: res.error || null
+          });
+        } catch (e) {
+          sendResponse({ ok: false, voices: [], source: 'fallback', error: (e && e.message) || String(e) });
+        }
+      })();
+      return true;
+    }
+
+    if (type === M.OFFSCREEN_APPLY_TTS_SETTINGS) {
+      applyTtsSettings(msg.settings);
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (type === M.OFFSCREEN_GET_PROVIDER_STATE) {
+      const s = dual.getState();
+      sendResponse({
+        ok: true,
+        preferred: s.preferred,
+        used: s.used,
+        currentProvider: s.currentProvider,
+        edgeDown: s.edgeDown,
+        lastFallbackReason: s.lastFallbackReason,
+        lastFallbackAt: s.lastFallbackAt,
+        active: s.active,
+        previewing: s.previewing,
+        edgeVoiceName: ttsSettings.edgeVoiceName,
+        ttsProvider: ttsSettings.ttsProvider
+      });
+      return false;
+    }
+
+    if (type === M.OFFSCREEN_TTS_PREVIEW) {
+      currentTtsTabId = msg.tabId != null ? msg.tabId : null;
+      try {
+        const previewId = dual.preview({
+          text: msg.text || '',
+          voiceName: msg.voiceName || ttsSettings.edgeVoiceName || '',
+          browserVoiceName: ttsSettings.voiceName || ''
+        });
+        sendResponse({ ok: true, previewId: previewId });
+      } catch (e) {
+        sendResponse({ ok: false, error: (e && e.message) || String(e) });
+      }
+      return false;
     }
 
     if (type === M.OFFSCREEN_START_CAPTURE) {
@@ -330,7 +454,7 @@
 
   // Clean up if the offscreen document is torn down.
   window.addEventListener('pagehide', function () {
-    try { tts.cancel(); } catch (e) {}
+    try { dual.cancel(); } catch (e) {}
     stopCapture(null);
   });
 })();

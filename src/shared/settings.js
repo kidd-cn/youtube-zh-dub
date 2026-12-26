@@ -16,6 +16,8 @@
     }
     if (typeof src.enabledPreference === 'boolean') out.enabledPreference = src.enabledPreference;
     if (typeof src.voiceName === 'string') out.voiceName = src.voiceName.trim();
+    if (src.ttsProvider === 'edge' || src.ttsProvider === 'browser') out.ttsProvider = src.ttsProvider;
+    if (typeof src.edgeVoiceName === 'string') out.edgeVoiceName = src.edgeVoiceName.trim();
     if (src.baseRate != null && Number.isFinite(Number(src.baseRate))) {
       out.baseRate = U.clamp ? U.clamp(Number(src.baseRate), C.MIN_RATE, C.MAX_RATE)
         : Math.max(C.MIN_RATE, Math.min(C.MAX_RATE, Number(src.baseRate)));

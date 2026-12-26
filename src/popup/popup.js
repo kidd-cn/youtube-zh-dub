@@ -148,6 +148,11 @@
     const rate = Number(settings.baseRate) || 1;
     $('range-rate').value = String(rate);
     $('rate-value').textContent = rate.toFixed(2) + 'x';
+    const provider = settings.ttsProvider === 'browser' ? 'browser' : 'edge';
+    $('provider-edge').checked = provider === 'edge';
+    $('provider-browser').checked = provider === 'browser';
+    $('edge-voice-field').hidden = provider !== 'edge';
+    $('browser-voice-field').hidden = provider === 'edge';
     renderApiKeyStatus();
   }
 
@@ -291,6 +296,8 @@
     $('sentence-box').hidden = true;
     $('asr-grant').hidden = true;
     $('card-actions').hidden = true;
+    $('provider-status').hidden = true;
+    $('provider-status').textContent = '';
     $('toggle-total').disabled = true;
     $('toggle-original').disabled = true;
     $('toggle-total').checked = false;
@@ -303,6 +310,7 @@
     if (tabId == null || !isYoutubeWatch(tabUrl)) return;
     const s = await sendTab({ type: M.GET_STATE });
     if (s && typeof s === 'object') renderState(s);
+    pollProviderState();
   }
 
   async function loadVoices() {
@@ -345,6 +353,98 @@
     if (!voices.length) {
       $('voice-hint').textContent = '未检测到系统中文语音，将回退使用浏览器默认语音。可在系统设置中安装中文语音后重试。';
     }
+  }
+
+  async function loadEdgeVoices() {
+    const select = $('select-edge-voice');
+    const hint = $('edge-voice-hint');
+    let voices = [];
+    let source = '';
+    const resp = await sendBackground({ type: M.TTS_GET_EDGE_VOICES });
+    if (resp && resp.ok && Array.isArray(resp.voices) && resp.voices.length) {
+      voices = resp.voices;
+      source = resp.source || '';
+    }
+    select.textContent = '';
+    const auto = document.createElement('option');
+    auto.value = '';
+    auto.textContent = '默认：晓晓（zh-CN-XiaoxiaoNeural）';
+    select.appendChild(auto);
+    if (voices.length) {
+      // Group by base locale (zh-CN / zh-TW / zh-HK) with the label from the offscreen parse.
+      const groups = new Map();
+      for (let i = 0; i < voices.length; i++) {
+        const v = voices[i];
+        const base = v.baseLocale || v.locale || 'zh';
+        if (!groups.has(base)) groups.set(base, { label: v.localeLabel || base, voices: [] });
+        groups.get(base).voices.push(v);
+      }
+      // Keep service ordering: zh-CN group (default voice first) then TW / HK.
+      for (const group of groups.values()) {
+        const optgroup = document.createElement('optgroup');
+        optgroup.label = group.label;
+        for (const v of group.voices) {
+          const opt = document.createElement('option');
+          opt.value = v.name;
+          const gender = v.genderLabel ? ' · ' + v.genderLabel : '';
+          const dialect = v.locale && v.baseLocale && v.locale !== v.baseLocale
+            ? '（' + (v.localeLabel || v.locale) + '）' : '';
+          opt.textContent = (v.displayName || v.name) + gender + dialect;
+          optgroup.appendChild(opt);
+        }
+        select.appendChild(optgroup);
+      }
+      const base = '已加载 ' + voices.length + ' 个中文音色';
+      if (source === 'live') hint.textContent = base + '（实时拉取自 Edge 服务）';
+      else if (source === 'storage') hint.textContent = base + '（来自本机缓存）';
+      else if (source === 'fallback') hint.textContent = base + '（Edge 服务拉取失败，使用内置清单兜底）';
+    } else {
+      hint.textContent = '音色列表加载失败，将使用内置清单兜底；不影响播放（默认晓晓）。';
+    }
+    const saved = settings.edgeVoiceName || '';
+    if (saved && !voices.some(function (v) { return v.name === saved; })) {
+      const opt = document.createElement('option');
+      opt.value = saved;
+      opt.textContent = saved + '（当前设置）';
+      select.appendChild(opt);
+    }
+    select.value = saved || '';
+  }
+
+  function renderProviderState(state) {
+    const statusEl = $('provider-status');
+    const inlineEl = $('provider-inline');
+    if (!state || !state.ok) {
+      inlineEl.textContent = '';
+      return;
+    }
+    const isEdge = state.currentProvider === 'edge' || (!state.currentProvider && state.used === 'edge');
+    let text;
+    if (state.currentProvider === 'browser' && state.edgeDown) {
+      text = '音源：浏览器内置（Edge 不可用：' + (state.lastFallbackReason || '失败') + '，可在此切回 Edge）';
+    } else if (state.currentProvider === 'browser' && state.preferred === 'browser') {
+      text = '音源：浏览器内置（手动选择）';
+    } else if (state.currentProvider === 'edge') {
+      text = '音源：Edge TTS' + (state.edgeVoiceName ? ' · ' + state.edgeVoiceName : '');
+    } else {
+      text = '音源：' + (state.preferred === 'edge' ? 'Edge TTS（待播放）' : '浏览器内置（待播放）');
+    }
+    if (lastState && (lastState.totalEnabled || lastState.status === 'active' || lastState.status === 'loading')) {
+      statusEl.hidden = false;
+      statusEl.textContent = text;
+      statusEl.classList.toggle('warn', !!(state.currentProvider === 'browser' && state.preferred === 'edge'));
+    } else {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+    inlineEl.textContent = state.used ? (state.used === 'edge' ? '当前：Edge' : '当前：内置') : '';
+    if (isEdge && state.edgeDown) inlineEl.textContent = 'Edge 不可用';
+  }
+
+  async function pollProviderState() {
+    if (!lastState || (!lastState.totalEnabled && lastState.status === 'idle')) return;
+    const resp = await sendBackground({ type: M.TTS_PROVIDER_STATE });
+    if (resp) renderProviderState(resp);
   }
 
   async function refreshCacheStats() {
@@ -486,6 +586,45 @@
       await sendTab({ type: M.SETTINGS_CHANGED });
     });
 
+    const providerRadios = document.querySelectorAll('input[name="tts-provider"]');
+    providerRadios.forEach(function (radio) {
+      radio.addEventListener('change', async function (e) {
+        if (!e.target.checked) return;
+        const provider = e.target.value === 'browser' ? 'browser' : 'edge';
+        settings = await saveSettings({ ttsProvider: provider });
+        renderSettings();
+        showNote($('provider-note'), provider === 'edge' ? '已切换到 Edge TTS 音源' : '已切换到浏览器内置音源', false);
+        setTimeout(function () { showNote($('provider-note'), '', false); }, 2500);
+        await sendTab({ type: M.SETTINGS_CHANGED });
+        pollProviderState();
+      });
+    });
+
+    $('select-edge-voice').addEventListener('change', async function (e) {
+      settings = await saveSettings({ edgeVoiceName: e.target.value || '' });
+      await sendTab({ type: M.SETTINGS_CHANGED });
+    });
+
+    $('btn-preview-voice').addEventListener('click', async function () {
+      const btn = $('btn-preview-voice');
+      const voiceName = $('select-edge-voice').value || '';
+      btn.disabled = true;
+      btn.textContent = '试听中…';
+      try {
+        const resp = await sendBackground({ type: M.TTS_PREVIEW, text: '', voiceName: voiceName });
+        if (!resp || resp.ok === false) {
+          showNote($('provider-note'), '试听失败：' + ((resp && resp.error && resp.error.message) || '未知错误'), true);
+        }
+      } catch (e) {
+        showNote($('provider-note'), '试听失败：' + String((e && e.message) || e), true);
+      } finally {
+        setTimeout(function () {
+          btn.disabled = false;
+          btn.textContent = '试听';
+        }, 2600);
+      }
+    });
+
     $('range-rate').addEventListener('input', function (e) {
       const v = parseFloat(e.target.value) || 1;
       $('rate-value').textContent = v.toFixed(2) + 'x';
@@ -566,6 +705,7 @@
     }
 
     loadVoices();
+    loadEdgeVoices();
     refreshCacheStats();
     checkBackground();
   }

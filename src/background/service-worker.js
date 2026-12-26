@@ -316,7 +316,6 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || !message.type) return false;
   const type = message.type;
   const senderTabId = sender && sender.tab && sender.tab.id != null ? sender.tab.id : null;
-
   // ---- Popup / content -> background ----
   if (type === M.PING_BACKGROUND) {
     let version = '';
@@ -425,6 +424,21 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     });
   }
 
+  if (type === M.TTS_PREFETCH) {
+    return respondAsync(sendResponse, async function () {
+      await enqueueOffscreenCommand(function () {
+        return sendToOffscreen({
+          type: M.OFFSCREEN_TTS_PREFETCH,
+          tabId: senderTabId,
+          text: message.text,
+          rate: message.rate,
+          voiceName: message.voiceName || ''
+        });
+      });
+      return { ok: true };
+    });
+  }
+
   if (type === M.TTS_PAUSE || type === M.TTS_RESUME || type === M.TTS_CANCEL) {
     return respondAsync(sendResponse, async function () {
       const offType = type === M.TTS_PAUSE ? M.OFFSCREEN_TTS_PAUSE
@@ -442,6 +456,47 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       return { ok: true, voices: (res && res.voices) || [] };
     }, function (err) {
       return { ok: false, error: serializeError(err), voices: [] };
+    });
+  }
+
+  if (type === M.TTS_GET_EDGE_VOICES) {
+    return respondAsync(sendResponse, async function () {
+      const res = await sendToOffscreen({
+        type: M.OFFSCREEN_GET_EDGE_VOICES,
+        allowFetch: message.allowFetch !== false
+      });
+      return {
+        ok: !!(res && res.ok),
+        voices: (res && res.voices) || [],
+        source: (res && res.source) || 'fallback',
+        fetchedAt: (res && res.fetchedAt) || null,
+        error: (res && res.error) || null
+      };
+    }, function (err) {
+      return { ok: false, error: serializeError(err), voices: [], source: 'fallback' };
+    });
+  }
+
+  if (type === M.TTS_PROVIDER_STATE) {
+    return respondAsync(sendResponse, async function () {
+      const res = await sendToOffscreen({ type: M.OFFSCREEN_GET_PROVIDER_STATE });
+      return Object.assign({ ok: true }, res || { ok: false });
+    }, function (err) {
+      return { ok: false, error: serializeError(err) };
+    });
+  }
+
+  if (type === M.TTS_PREVIEW) {
+    return respondAsync(sendResponse, async function () {
+      const res = await enqueueOffscreenCommand(function () {
+        return sendToOffscreen({
+          type: M.OFFSCREEN_TTS_PREVIEW,
+          tabId: senderTabId,
+          text: message.text || '',
+          voiceName: message.voiceName || ''
+        });
+      });
+      return res || { ok: true };
     });
   }
 
@@ -501,6 +556,23 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   }
 
   // ---- Offscreen -> background ----
+  if (type === M.OFFSCREEN_GET_SETTINGS) {
+    // Offscreen documents have no chrome.storage; hand out the TTS-relevant settings.
+    return respondAsync(sendResponse, async function () {
+      const settings = await U.getSettings();
+      return {
+        ok: true,
+        settings: {
+          ttsProvider: settings.ttsProvider,
+          edgeVoiceName: settings.edgeVoiceName,
+          voiceName: settings.voiceName
+        }
+      };
+    }, function (err) {
+      return { ok: false, error: serializeError(err) };
+    });
+  }
+
   if (type === M.OFFSCREEN_TTS_EVENT) {
     const tabId = message.tabId;
     if (tabId != null) {
@@ -521,4 +593,26 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   }
 
   return false;
+});
+
+// ---------------------------------------------------------------------------
+// Push TTS settings to the offscreen document whenever they change.
+// Offscreen documents have no chrome.storage, and the TTS pipeline must react to
+// provider/voice switches even when no YouTube tab (content script) exists.
+// ---------------------------------------------------------------------------
+chrome.storage.onChanged.addListener(function (changes, areaName) {
+  if (areaName !== 'local' || !changes[C.STORAGE_KEY]) return;
+  Promise.all([U.getSettings(), hasOffscreenDocument()]).then(function (results) {
+    const settings = results[0];
+    const exists = results[1];
+    if (!exists) return; // nothing to push; offscreen pulls settings at boot
+    return sendToOffscreen({
+      type: M.OFFSCREEN_APPLY_TTS_SETTINGS,
+      settings: {
+        ttsProvider: settings.ttsProvider,
+        edgeVoiceName: settings.edgeVoiceName,
+        voiceName: settings.voiceName
+      }
+    });
+  }).catch(function () { /* best effort */ });
 });

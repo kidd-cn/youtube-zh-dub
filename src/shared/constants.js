@@ -53,7 +53,37 @@
       enabledPreference: false,
       voiceName: '',
       baseRate: 1.0,
-      asrFallbackEnabled: true
+      asrFallbackEnabled: true,
+      ttsProvider: 'edge',                   // 'edge' (M2 默认) | 'browser'
+      edgeVoiceName: 'zh-CN-XiaoxiaoNeural'  // 默认音色：晓晓（PRD §4.2）
+    },
+
+    // Edge TTS（微软非官方接口，免费）。2026-12-26 实测核对（详见 docs/TECH-NOTES.md §6）：
+    //  - WSS 主端点 speech.platform.bing.com 可用（任意 Origin、无需 Cookie）；兼容端点
+    //    api.msedgeservices.com 当前 403，仅作主端点失败后的备用尝试。
+    //  - Sec-MS-GEC 使用 v2 算法（Sec-MS-GEC-Version = "2-<chromium 版本>"）；v1 已被拒绝。
+    //  - 音色列表端点共 309 个音色，其中中文 14 个（含粤语/台湾/东北话/陕西话）。
+    // TrustedClientToken 为 Edge 浏览器“大声朗读”公开的公共令牌，非机密（见 README）。
+    EDGE_TTS: {
+      TRUSTED_CLIENT_TOKEN: '6A5AA1D4EAFF4E9FB37E23D68491D6F4',
+      WSS_ENDPOINTS: [
+        'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1',
+        'wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1'
+      ],
+      VOICES_LIST_ENDPOINTS: [
+        'https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list',
+        'https://api.msedgeservices.com/tts/cognitiveservices/voices/list'
+      ],
+      CHROMIUM_FULL_VERSION: '143.0.3650.75',
+      OUTPUT_FORMAT: 'audio-24khz-48kbitrate-mono-mp3',
+      CONNECT_TIMEOUT_MS: 4000,
+      FIRST_AUDIO_TIMEOUT_MS: 3000,          // PRD §8：首句等待 >3s 回退内置
+      TURN_TIMEOUT_MS: 20000,
+      VOICES_FETCH_TIMEOUT_MS: 6000,
+      VOICES_STORAGE_TTL_MS: 7 * 24 * 60 * 60 * 1000,
+      PREFETCH_MAX_ENTRIES: 4,
+      PREVIEW_TEXT: '你好，这是一段中文配音试听。',
+      VOICES_STORAGE_KEY: 'ytzh_edge_voices_cache'
     },
 
     // Playback scheduling
@@ -134,6 +164,19 @@
       OFFSCREEN_TTS_CANCEL: 'OFFSCREEN_TTS_CANCEL',
       OFFSCREEN_GET_VOICES: 'OFFSCREEN_GET_VOICES',
       OFFSCREEN_TTS_EVENT: 'OFFSCREEN_TTS_EVENT',
+      // M2 Edge TTS
+      TTS_PREFETCH: 'TTS_PREFETCH',
+      TTS_GET_EDGE_VOICES: 'TTS_GET_EDGE_VOICES',
+      TTS_PROVIDER_STATE: 'TTS_PROVIDER_STATE',
+      TTS_PREVIEW: 'TTS_PREVIEW',
+      OFFSCREEN_TTS_PREFETCH: 'OFFSCREEN_TTS_PREFETCH',
+      OFFSCREEN_GET_EDGE_VOICES: 'OFFSCREEN_GET_EDGE_VOICES',
+      OFFSCREEN_GET_PROVIDER_STATE: 'OFFSCREEN_GET_PROVIDER_STATE',
+      OFFSCREEN_TTS_PREVIEW: 'OFFSCREEN_TTS_PREVIEW',
+      // offscreen documents have no chrome.storage: the service worker pushes TTS settings
+      // (provider / voices) on change, and answers the offscreen's boot-time query.
+      OFFSCREEN_APPLY_TTS_SETTINGS: 'OFFSCREEN_APPLY_TTS_SETTINGS',
+      OFFSCREEN_GET_SETTINGS: 'OFFSCREEN_GET_SETTINGS',
       OFFSCREEN_START_CAPTURE: 'OFFSCREEN_START_CAPTURE',
       OFFSCREEN_STOP_CAPTURE: 'OFFSCREEN_STOP_CAPTURE',
       OFFSCREEN_ASR_RESET: 'OFFSCREEN_ASR_RESET',

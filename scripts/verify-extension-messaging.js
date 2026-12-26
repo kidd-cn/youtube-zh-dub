@@ -151,13 +151,33 @@ async function main() {
     await sw.send('Runtime.enable');
 
     // Intercept GLM calls made by the service worker and return controlled responses.
+    // Also intercept the Edge TTS voices list so the M2 checks stay hermetic (no real network).
     let mockMode = 'success';
     let reqCount = 0;
     const seenAuth = [];
+    const MOCK_EDGE_VOICES = [
+      { ShortName: 'zh-CN-XiaoxiaoNeural', Locale: 'zh-CN', Gender: 'Female', LocaleName: 'Chinese (Mandarin, Simplified)', FriendlyName: 'Microsoft Xiaoxiao Online (Natural)', VoiceTag: { ContentCategories: ['News'], VoicePersonalities: ['Warm'] } },
+      { ShortName: 'zh-CN-YunxiNeural', Locale: 'zh-CN', Gender: 'Male', LocaleName: 'Chinese (Mandarin, Simplified)', FriendlyName: 'Microsoft Yunxi Online (Natural)', VoiceTag: { ContentCategories: ['Novel'], VoicePersonalities: ['Lively'] } },
+      { ShortName: 'zh-HK-HiuMaanNeural', Locale: 'zh-HK', Gender: 'Female', LocaleName: 'Chinese (Cantonese, Traditional)', FriendlyName: 'Microsoft HiuMaan Online (Natural)', VoiceTag: { ContentCategories: ['General'], VoicePersonalities: ['Friendly'] } }
+    ];
     sw.ws.addEventListener('message', (ev) => {
       const m = JSON.parse(ev.data);
       if (m.method !== 'Fetch.requestPaused' || !m.params || !m.params.request) return;
       const url = m.params.request.url || '';
+      if (url.includes('speech.platform.bing.com') || url.includes('api.msedgeservices.com')) {
+        reqCount++;
+        sw.ws.send(JSON.stringify({
+          id: 800000 + reqCount,
+          method: 'Fetch.fulfillRequest',
+          params: {
+            requestId: m.params.requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+            body: Buffer.from(JSON.stringify(MOCK_EDGE_VOICES)).toString('base64')
+          }
+        }));
+        return;
+      }
       if (!url.includes('open.bigmodel.cn')) {
         sw.ws.send(JSON.stringify({ id: 900000 + (++reqCount), method: 'Fetch.continueRequest', params: { requestId: m.params.requestId } }));
         return;
@@ -194,7 +214,7 @@ async function main() {
         // Intentionally never fulfill; fetchWithTimeout must reject after 15s.
       }
     });
-    await sw.send('Fetch.enable', { patterns: [{ urlPattern: '*open.bigmodel.cn*' }] });
+    await sw.send('Fetch.enable', { patterns: [{ urlPattern: '*open.bigmodel.cn*' }, { urlPattern: '*speech.platform.bing.com*' }, { urlPattern: '*api.msedgeservices.com*' }] });
 
     const popupTarget = await browser.send('Target.createTarget', { url: 'chrome-extension://' + extId + '/src/popup/popup.html' });
     await sleep(700);
@@ -205,7 +225,7 @@ async function main() {
     await sleep(500);
 
     const manifestVersion = await popup.evalJs('chrome.runtime.getManifest().version');
-    if (manifestVersion !== '0.1.2') throw new Error('manifest 版本应为 0.1.2，实际 ' + manifestVersion);
+    if (manifestVersion !== '0.2.0') throw new Error('manifest 版本应为 0.2.0，实际 ' + manifestVersion);
 
     const ping = await popup.evalJs(`new Promise(function (resolve) {
       chrome.runtime.sendMessage({ type: 'PING_BACKGROUND' }, function (resp) {
@@ -297,6 +317,64 @@ async function main() {
     const beforeMissing = reqCount;
     await runTestKeyCase('TEST_API_KEY missing key', ['Key 测试失败', '未填写 GLM API Key', 'code=auth']);
     if (reqCount !== beforeMissing) throw new Error('缺少 Key 时不应发起网络请求');
+
+    // ------------------------- M2: Edge TTS wiring -------------------------
+    // The popup's Edge voice list goes popup -> service worker -> offscreen -> voices
+    // endpoint, exercising the real offscreen document lifecycle and message routing.
+    // The offscreen document is its own CDP target (not interceptable via the SW session),
+    // so this accepts both outcomes: live fetch (network available) or the embedded
+    // fallback list (offline) — both prove the full wiring works.
+    await waitUntil(async () => {
+      const html = await popup.evalJs(`document.getElementById('select-edge-voice').innerHTML`);
+      return html.includes('zh-CN-XiaoxiaoNeural');
+    }, 15000, 'edge voice list populated (live or fallback)');
+    const edgeSelectText = await popup.evalJs(`document.getElementById('edge-voice-hint').textContent`);
+    if (!/已加载 \d+ 个中文音色/.test(edgeSelectText)) {
+      throw new Error('Edge 音色提示异常：' + edgeSelectText);
+    }
+    const providerChecked = await popup.evalJs(`document.getElementById('provider-edge').checked`);
+    if (!providerChecked) throw new Error('默认音源应为 Edge TTS');
+    console.log('[PASS] M2 edge voice list loaded via offscreen -> ' + edgeSelectText);
+
+    // Preview through the popup with the browser provider (hermetic: no WSS involved).
+    const previewResp = await popup.evalJs(`new Promise(function (resolve) {
+      chrome.runtime.sendMessage({ type: 'TTS_PREVIEW', voiceName: 'zh-CN-XiaoxiaoNeural' }, function (resp) {
+        resolve(resp || null);
+      });
+    })`);
+    if (!previewResp || previewResp.ok !== true || !String(previewResp.previewId).startsWith('preview-')) {
+      throw new Error('TTS_PREVIEW 响应异常：' + JSON.stringify(previewResp));
+    }
+    console.log('[PASS] M2 TTS_PREVIEW round-trip (popup -> SW -> offscreen)');
+
+    // Provider state reflects a manual switch to browser and back to edge.
+    const switchToBrowser = await popup.evalJs(`(function () {
+      const el = document.getElementById('provider-browser');
+      el.checked = true;
+      el.dispatchEvent(new Event('change'));
+      return true;
+    })()`);
+    void switchToBrowser;
+    await waitUntil(async () => {
+      const s = await popup.evalJs(`new Promise(function (resolve) {
+        chrome.runtime.sendMessage({ type: 'TTS_PROVIDER_STATE' }, function (resp) { resolve(resp || null); });
+      })`);
+      return s && s.ok && s.preferred === 'browser';
+    }, 3000, 'provider switch to browser');
+    const stateBrowser = await popup.evalJs(`(function () {
+      const el = document.getElementById('provider-edge');
+      el.checked = true;
+      el.dispatchEvent(new Event('change'));
+      return true;
+    })()`);
+    void stateBrowser;
+    await waitUntil(async () => {
+      const s = await popup.evalJs(`new Promise(function (resolve) {
+        chrome.runtime.sendMessage({ type: 'TTS_PROVIDER_STATE' }, function (resp) { resolve(resp || null); });
+      })`);
+      return s && s.ok && s.preferred === 'edge';
+    }, 3000, 'provider switch back to edge');
+    console.log('[PASS] M2 provider switch persists and reports via TTS_PROVIDER_STATE');
 
     const swExceptions = sw.events.filter((e) => e.method === 'Runtime.exceptionThrown');
     const popupExceptions = popup.events.filter((e) => e.method === 'Runtime.exceptionThrown');

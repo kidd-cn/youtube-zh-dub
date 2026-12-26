@@ -34,6 +34,8 @@
         <div class="sentence-en" id="current-original"></div>
       </div>
 
+      <div class="provider-status" id="provider-status" hidden></div>
+
       <div class="asr-grant" id="asr-grant" hidden>
         <div class="asr-grant-text">Chrome 需要用扩展图标点击授权一次，才能捕获标签页音频做 ASR 备用。</div>
         <button type="button" class="btn btn-primary btn-block" id="btn-asr-grant">启用 ASR 备用</button>
@@ -85,11 +87,33 @@
       </div>
 
       <div class="field">
+        <div class="field-label-row">
+          <span class="field-label">音源</span>
+          <span class="provider-inline" id="provider-inline"></span>
+        </div>
+        <div class="provider-row" role="radiogroup" aria-label="音源选择">
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-edge" value="edge"> <span>Edge TTS 自然音色（默认）</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-browser" value="browser"> <span>浏览器内置语音</span></label>
+        </div>
+        <div class="field-hint" id="provider-hint">默认走 Edge TTS（微软免费自然音色，非官方接口）；连接失败/超时自动回退浏览器内置念同一句，不阻塞播放。Edge 整体不可用时会保持内置音源，直到手动切回。</div>
+        <div class="save-note" id="provider-note" hidden></div>
+      </div>
+
+      <div class="field" id="edge-voice-field">
+        <div class="field-label-row">
+          <label class="field-label" for="select-edge-voice">Edge 音色</label>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-voice" title="用当前所选音色朗读一句示例">试听</button>
+        </div>
+        <select id="select-edge-voice" class="input select"></select>
+        <div class="field-hint" id="edge-voice-hint">从 Edge 服务动态拉取全部中文音色（含粤语 / 台湾 / 方言），按语种分组；默认晓晓（zh-CN-XiaoxiaoNeural）。</div>
+      </div>
+
+      <div class="field" id="browser-voice-field" hidden>
         <label class="field-label" for="select-voice">中文音色（浏览器语音）</label>
         <select id="select-voice" class="input select">
           <option value="">自动选择（推荐中文普通话）</option>
         </select>
-        <div class="field-hint" id="voice-hint">M1 使用 Chrome / macOS 内置中文语音；M2 将增加 Edge TTS 自然音色。</div>
+        <div class="field-hint" id="voice-hint">使用 Chrome / macOS 内置中文语音；Edge TTS 不可用时的回退音源。</div>
       </div>
 
       <div class="field">
@@ -137,7 +161,7 @@
 
     <footer class="footer">
       <span>API Key 仅存本机 · 无账号 · 无后端 · 无埋点</span>
-      <span>v0.1.2 M1</span>
+      <span>v0.2.0 M2</span>
     </footer>
   </div>
 
