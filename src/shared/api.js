@@ -93,21 +93,27 @@
       const j = JSON.parse(bodyText);
       if (j && j.error) detail = j.error.message || j.error.code || body;
     } catch (e) { /* keep raw body */ }
-    if (status === 401 || status === 403) {
-      return new GlmApiError('auth', 'GLM API Key 未填写或无效（' + status + '），请在扩展 popup 中填写/检查 Key', { status: status, retryable: false, detail: detail });
+    if (status === 401) {
+      return new GlmApiError('auth', 'GLM API Key 无效或已过期（HTTP 401），请在扩展 popup 检查/重新保存 Key' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
+    }
+    if (status === 403) {
+      return new GlmApiError('auth', 'GLM API 拒绝访问（HTTP 403）：Key 无权限、账户受限或欠费，请检查 Key 与账户状态' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
+    }
+    if (status === 404) {
+      return new GlmApiError('not_found', 'GLM API 接口或模型不存在（HTTP 404），请确认扩展版本与模型配置' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
     }
     if (status === 429) {
-      return new GlmApiError('rate_limit', '智谱 API 限流（429），稍后重试', { status: status, retryable: true, detail: detail });
+      return new GlmApiError('rate_limit', '智谱 API 限流或额度不足（HTTP 429），请稍后重试并检查账户额度' + (detail ? '：' + detail : ''), { status: status, retryable: true, detail: detail });
     }
     if (status >= 500) {
-      return new GlmApiError('server', '智谱 API 服务错误（' + status + '）', { status: status, retryable: true, detail: detail });
+      return new GlmApiError('server', '智谱 API 服务错误（HTTP ' + status + '），请稍后重试' + (detail ? '：' + detail : ''), { status: status, retryable: true, detail: detail });
     }
-    return new GlmApiError('api_error', '智谱 API 请求失败（' + status + '）' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
+    return new GlmApiError('api_error', '智谱 API 请求失败（HTTP ' + status + '）' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
   }
 
   async function fetchWithTimeout(url, options, timeoutMs, fetchImpl) {
     const f = fetchImpl || fetch;
-    const ms = timeoutMs || 20000;
+    const ms = timeoutMs || C.TRANSLATE_TIMEOUT_MS || 15000;
     let timer = null;
     let controller = null;
     const opts = Object.assign({}, options || {});
@@ -120,12 +126,37 @@
       return await f(url, opts);
     } catch (err) {
       if (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')) {
-        throw new GlmApiError('timeout', '请求超时（' + Math.round(ms / 1000) + ' 秒）', { retryable: true });
+        throw new GlmApiError('timeout', 'GLM 请求超时（' + Math.round(ms / 1000) + ' 秒），请检查网络/代理后重试', { retryable: true });
       }
-      throw new GlmApiError('network', '网络请求失败：' + (err && err.message ? err.message : String(err)), { retryable: true });
+      throw new GlmApiError('network', '网络请求失败（无法连接 open.bigmodel.cn）：' + (err && err.message ? err.message : String(err)), { retryable: true });
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  // The fetch abort timer stops once response headers arrive; a server can still stall while
+  // sending the body. Guard the whole attempt so the MV3 message port always gets a response.
+  function withHardTimeout(promise, ms, label) {
+    const limit = ms || C.TRANSLATE_TIMEOUT_MS || 15000;
+    return new Promise(function (resolve, reject) {
+      let settled = false;
+      const timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        reject(new GlmApiError('timeout', (label || 'GLM 请求') + '超时（' + Math.round(limit / 1000) + ' 秒），请检查网络/代理后重试', { retryable: true }));
+      }, limit);
+      Promise.resolve(promise).then(function (value) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      }, function (err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
   }
 
   async function withRetries(fn, options) {
@@ -162,27 +193,30 @@
       description: input.description,
       model: model
     });
+    const timeoutMs = input.timeoutMs || C.TRANSLATE_TIMEOUT_MS || 15000;
     const result = await withRetries(async function () {
-      const res = await fetchWithTimeout(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer ' + apiKey
-        },
-        body: JSON.stringify(requestBody)
-      }, input.timeoutMs || C.TRANSLATE_TIMEOUT_MS || 25000, input.fetchImpl);
-      if (!res.ok) {
-        let text = '';
-        try { text = await res.text(); } catch (e) { text = ''; }
-        throw classifyHttpError(res.status, text);
-      }
-      let json = null;
-      try { json = await res.json(); } catch (e) {
-        throw new GlmApiError('invalid_response', '智谱 API 返回格式异常', { retryable: true });
-      }
-      const translation = parseTranslationResponse(json);
-      if (!translation) throw new GlmApiError('invalid_response', '模型返回空译文', { retryable: true });
-      return translation;
+      return withHardTimeout((async function () {
+        const res = await fetchWithTimeout(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + apiKey
+          },
+          body: JSON.stringify(requestBody)
+        }, timeoutMs, input.fetchImpl);
+        if (!res.ok) {
+          let text = '';
+          try { text = await res.text(); } catch (e) { text = ''; }
+          throw classifyHttpError(res.status, text);
+        }
+        let json = null;
+        try { json = await res.json(); } catch (e) {
+          throw new GlmApiError('invalid_response', '智谱 API 返回格式异常', { retryable: true });
+        }
+        const translation = parseTranslationResponse(json);
+        if (!translation) throw new GlmApiError('invalid_response', '模型返回空译文', { retryable: true });
+        return translation;
+      })(), timeoutMs, 'GLM 翻译请求');
     }, {
       retryCount: input.retryCount,
       baseDelayMs: input.baseDelayMs,
@@ -237,26 +271,29 @@
     form.append('stream', 'false');
     if (input.prompt) form.append('prompt', String(input.prompt).slice(0, 8000));
 
+    const timeoutMs = input.timeoutMs || C.TRANSLATE_TIMEOUT_MS || 15000;
     return withRetries(async function () {
-      const res = await fetchWithTimeout(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + apiKey
-        },
-        body: form
-      }, input.timeoutMs || C.TRANSLATE_TIMEOUT_MS || 25000, input.fetchImpl);
-      if (!res.ok) {
-        let text = '';
-        try { text = await res.text(); } catch (e) { text = ''; }
-        throw classifyHttpError(res.status, text);
-      }
-      let json = null;
-      try { json = await res.json(); } catch (e) {
-        throw new GlmApiError('invalid_response', 'ASR 返回格式异常', { retryable: true });
-      }
-      const text = U.normalizeWhitespace ? U.normalizeWhitespace(json && json.text || '') : String(json && json.text || '').trim();
-      if (!text) throw new GlmApiError('empty_transcript', 'ASR 返回空文本', { retryable: true });
-      return text;
+      return withHardTimeout((async function () {
+        const res = await fetchWithTimeout(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + apiKey
+          },
+          body: form
+        }, timeoutMs, input.fetchImpl);
+        if (!res.ok) {
+          let text = '';
+          try { text = await res.text(); } catch (e) { text = ''; }
+          throw classifyHttpError(res.status, text);
+        }
+        let json = null;
+        try { json = await res.json(); } catch (e) {
+          throw new GlmApiError('invalid_response', 'ASR 返回格式异常', { retryable: true });
+        }
+        const text = U.normalizeWhitespace ? U.normalizeWhitespace(json && json.text || '') : String(json && json.text || '').trim();
+        if (!text) throw new GlmApiError('empty_transcript', 'ASR 返回空文本', { retryable: true });
+        return text;
+      })(), timeoutMs, 'GLM ASR 请求');
     }, {
       retryCount: input.retryCount,
       baseDelayMs: input.baseDelayMs,
@@ -281,6 +318,7 @@
     parseTranslationResponse: parseTranslationResponse,
     classifyHttpError: classifyHttpError,
     fetchWithTimeout: fetchWithTimeout,
+    withHardTimeout: withHardTimeout,
     withRetries: withRetries,
     translateText: translateText,
     transcribeAudio: transcribeAudio,

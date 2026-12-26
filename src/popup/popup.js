@@ -11,6 +11,7 @@
   let tabUrl = '';
   let lastState = null;
   let pollTimer = null;
+  let backgroundInfo = null;
 
   function isYoutubeWatch(url) {
     try {
@@ -35,18 +36,62 @@
     });
   }
 
+  function makeMessagingError(rawMessage) {
+    const raw = String(rawMessage || '未知错误');
+    const noResponse = /message port closed|Receiving end does not exist|Could not establish connection|Extension context invalidated|service worker|空响应/i.test(raw);
+    if (noResponse) {
+      return {
+        code: 'messaging',
+        message: '扩展后台服务未响应（可能扩展刚更新但后台未重载、被浏览器休眠或扩展已失效）；请到 chrome://extensions/ 点击“重新加载”本扩展，刷新页面后重试。',
+        detail: raw
+      };
+    }
+    return { code: 'messaging', message: '扩展内部消息失败：' + raw, detail: raw };
+  }
+
   function sendBackground(msg) {
     return new Promise(function (resolve) {
       try {
         chrome.runtime.sendMessage(msg, function (resp) {
           const err = chrome.runtime.lastError;
-          if (err) resolve({ ok: false, error: { code: 'messaging', message: err.message } });
-          else resolve(resp || { ok: true });
+          if (err) {
+            resolve({ ok: false, error: makeMessagingError(err.message) });
+            return;
+          }
+          if (resp === undefined || resp === null) {
+            resolve({ ok: false, error: makeMessagingError('扩展后台返回了空响应') });
+            return;
+          }
+          resolve(resp);
         });
       } catch (e) {
-        resolve({ ok: false, error: { code: 'messaging', message: String(e && e.message || e) } });
+        resolve({ ok: false, error: makeMessagingError(String((e && e.message) || e)) });
       }
     });
+  }
+
+  async function checkBackground() {
+    const el = $('bg-status');
+    if (!el) return;
+    const popupVersion = chrome.runtime.getManifest().version;
+    const resp = await sendBackground({ type: M.PING_BACKGROUND });
+    if (resp && resp.ok) {
+      const bgVersion = resp.version || '未知';
+      backgroundInfo = { version: bgVersion };
+      if (bgVersion === popupVersion) {
+        el.className = 'key-status ok';
+        el.textContent = '后台服务：已就绪 · v' + bgVersion;
+      } else {
+        el.className = 'key-status err';
+        el.textContent = '后台版本不一致（界面 v' + popupVersion + ' / 后台 v' + bgVersion + '）：请到 chrome://extensions/ 重新加载本扩展';
+      }
+      return;
+    }
+    backgroundInfo = null;
+    const err = (resp && resp.error) || {};
+    const raw = err.detail || err.message || '未响应';
+    el.className = 'key-status err';
+    el.textContent = '后台服务未就绪：请在 chrome://extensions/ 重新加载本扩展后重试（' + raw + '）';
   }
 
   function fmtTime(ts) {
@@ -422,6 +467,7 @@
           if (err.status) meta.push('HTTP ' + err.status);
           if (err.detail) meta.push(String(err.detail).replace(/\s+/g, ' ').slice(0, 240));
           showNote($('key-note'), 'Key 测试失败：' + (err.message || '未知错误') + (meta.length ? '（' + meta.join(' · ') + '）' : ''), true);
+          if (err.code === 'messaging') checkBackground();
         }
         await pollState();
         renderApiKeyStatus();
@@ -519,6 +565,7 @@
 
     loadVoices();
     refreshCacheStats();
+    checkBackground();
   }
 
   document.addEventListener('DOMContentLoaded', init);

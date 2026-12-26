@@ -83,19 +83,30 @@
   // ---------------------------------------------------------------------------
   // Messaging / state broadcast
   // ---------------------------------------------------------------------------
+  function messagingError(rawMessage) {
+    const raw = String(rawMessage || '扩展后台返回了空响应');
+    return {
+      code: 'messaging',
+      message: '扩展后台服务未响应（可能扩展刚更新但后台未重载、被浏览器休眠或扩展已失效）；请到 chrome://extensions/ 重新加载本扩展并刷新页面后重试。',
+      detail: raw
+    };
+  }
+
   function bgSend(msg) {
     return new Promise(function (resolve) {
       try {
         chrome.runtime.sendMessage(msg, function (resp) {
           const err = chrome.runtime.lastError;
           if (err) {
-            resolve({ ok: false, error: { code: 'messaging', message: err.message || String(err) } });
+            resolve({ ok: false, error: messagingError(err.message || String(err)) });
+          } else if (resp === undefined || resp === null) {
+            resolve({ ok: false, error: messagingError('扩展后台返回了空响应') });
           } else {
-            resolve(resp || { ok: true });
+            resolve(resp);
           }
         });
       } catch (e) {
-        resolve({ ok: false, error: { code: 'messaging', message: String((e && e.message) || e) } });
+        resolve({ ok: false, error: messagingError((e && e.message) || e) });
       }
     });
   }
@@ -894,7 +905,8 @@
               return;
             }
             recordError(err.code || 'translate_error',
-              '第 ' + (unitIndex + 1) + ' 句翻译失败，已跳过：' + (err.message || '未知错误'));
+              '第 ' + (unitIndex + 1) + ' 句翻译失败，已跳过：' + (err.message || '未知错误'),
+              { status: err.status, detail: err.detail });
             if (scheduler) scheduler.markUnit(unitIndex, 'failed');
           }
           pumpTranslations(ts, sid);

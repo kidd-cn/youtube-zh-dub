@@ -269,152 +269,153 @@ async function startAsrCapture(tabId, meta, streamId) {
 // ---------------------------------------------------------------------------
 // Message routing
 // ---------------------------------------------------------------------------
+function safeSendResponse(sendResponse, payload) {
+  try {
+    sendResponse(payload);
+  } catch (e) {
+    // The originating popup/tab may have closed before the async work finished.
+  }
+}
+
+// Every asynchronous handler uses this helper: it synchronously returns true so Chrome keeps
+// the message channel open, always resolves to a response object, and converts any sync throw
+// or rejected promise into a structured {ok:false,error} response instead of a port-closed error.
+function respondAsync(sendResponse, task, onError) {
+  Promise.resolve().then(task).then(
+    function (result) {
+      safeSendResponse(sendResponse, result);
+    },
+    function (err) {
+      const fallback = onError
+        ? onError(err)
+        : { ok: false, error: serializeError(err) };
+      safeSendResponse(sendResponse, fallback);
+    }
+  );
+  return true;
+}
+
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || !message.type) return false;
   const type = message.type;
+  const senderTabId = sender && sender.tab && sender.tab.id != null ? sender.tab.id : null;
 
-  // ---- Content script -> background ----
+  // ---- Popup / content -> background ----
+  if (type === M.PING_BACKGROUND) {
+    let version = '';
+    try { version = chrome.runtime.getManifest().version; } catch (e) { version = ''; }
+    safeSendResponse(sendResponse, { ok: true, version: version, time: Date.now() });
+    return false;
+  }
+
   if (type === M.TRANSLATE) {
-    (async function () {
+    return respondAsync(sendResponse, async function () {
+      const videoId = message.videoId || 'unknown';
+      const cacheKey = U.buildCacheKey(videoId, message.text || '');
       try {
-        const videoId = message.videoId || 'unknown';
-        const cacheKey = U.buildCacheKey(videoId, message.text || '');
-        try {
-          const cached = await cacheGet(cacheKey);
-          if (cached && cached.translation) {
-            sendResponse({ ok: true, translation: cached.translation, cached: true });
-            return;
-          }
-        } catch (e) {
-          console.warn('[YTZH] cache read failed', e);
+        const cached = await cacheGet(cacheKey);
+        if (cached && cached.translation) {
+          return { ok: true, translation: cached.translation, cached: true };
         }
-        const settings = await U.getSettings();
-        const translation = await U.translateText({
-          apiKey: settings.apiKey,
-          text: message.text,
-          title: message.title,
-          description: message.description
-        });
-        try {
-          await cachePut({
-            key: cacheKey,
-            videoId: videoId,
-            source: message.text,
-            translation: translation,
-            createdAt: Date.now()
-          });
-        } catch (e) {
-          console.warn('[YTZH] cache write failed', e);
-        }
-        sendResponse({ ok: true, translation: translation, cached: false });
-      } catch (err) {
-        const error = serializeError(err);
-        sendResponse({ ok: false, error: error });
+      } catch (e) {
+        console.warn('[YTZH] cache read failed', e);
       }
-    })();
-    return true;
+      const settings = await U.getSettings();
+      const translation = await U.translateText({
+        apiKey: settings.apiKey,
+        text: message.text,
+        title: message.title,
+        description: message.description
+      });
+      try {
+        await cachePut({
+          key: cacheKey,
+          videoId: videoId,
+          source: message.text,
+          translation: translation,
+          createdAt: Date.now()
+        });
+      } catch (e) {
+        console.warn('[YTZH] cache write failed', e);
+      }
+      return { ok: true, translation: translation, cached: false };
+    });
   }
 
   if (type === M.CLEAR_CACHE) {
-    (async function () {
-      try {
-        const cleared = await cacheClear();
-        sendResponse({ ok: true, cleared: cleared });
-      } catch (err) {
-        sendResponse({ ok: false, error: serializeError(err) });
-      }
-    })();
-    return true;
+    return respondAsync(sendResponse, async function () {
+      const cleared = await cacheClear();
+      return { ok: true, cleared: cleared };
+    });
   }
 
   if (type === M.CACHE_STATS) {
-    (async function () {
-      try {
-        const count = await cacheCount();
-        sendResponse({ ok: true, count: count });
-      } catch (err) {
-        sendResponse({ ok: false, error: serializeError(err) });
-      }
-    })();
-    return true;
+    return respondAsync(sendResponse, async function () {
+      const count = await cacheCount();
+      return { ok: true, count: count };
+    });
   }
 
   if (type === M.TEST_API_KEY) {
-    (async function () {
-      try {
-        const settings = await U.getSettings();
-        if (!settings.apiKey) {
-          const err = U.authError('未填写 GLM API Key，请在扩展 popup 中填写并保存');
-          sendResponse({ ok: false, error: serializeError(err) });
-          return;
-        }
-        const translation = await U.translateText({
-          apiKey: settings.apiKey,
-          text: 'Hello, this is a connection test.',
-          title: 'API Key connection test',
-          description: ''
-        });
-        sendResponse({ ok: true, translation: translation });
-      } catch (err) {
-        sendResponse({ ok: false, error: serializeError(err) });
+    return respondAsync(sendResponse, async function () {
+      const settings = await U.getSettings();
+      if (!settings.apiKey) {
+        const err = U.authError('未填写 GLM API Key，请在扩展 popup 中填写并保存');
+        return { ok: false, error: serializeError(err) };
       }
-    })();
-    return true;
+      // Single short attempt: the test must answer well before Chrome's MV3 service worker
+      // idle timeout, so a slow network yields a readable timeout instead of a closed port.
+      const translation = await U.translateText({
+        apiKey: settings.apiKey,
+        text: 'Hello, this is a connection test.',
+        title: 'API Key connection test',
+        description: '',
+        timeoutMs: C.TEST_API_KEY_TIMEOUT_MS || 15000,
+        retryCount: 0
+      });
+      return { ok: true, translation: translation };
+    });
   }
 
   if (type === M.TTS_SPEAK) {
-    (async function () {
-      try {
-        const tabId = sender.tab && sender.tab.id;
-        const res = await enqueueOffscreenCommand(function () {
-          return sendToOffscreen({
-            type: M.OFFSCREEN_TTS_SPEAK,
-            tabId: tabId,
-            id: message.id,
-            text: message.text,
-            rate: message.rate,
-            voiceName: message.voiceName || ''
-          });
+    return respondAsync(sendResponse, async function () {
+      const res = await enqueueOffscreenCommand(function () {
+        return sendToOffscreen({
+          type: M.OFFSCREEN_TTS_SPEAK,
+          tabId: senderTabId,
+          id: message.id,
+          text: message.text,
+          rate: message.rate,
+          voiceName: message.voiceName || ''
         });
-        sendResponse(res || { ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: serializeError(err) });
-      }
-    })();
-    return true;
+      });
+      return res || { ok: true };
+    });
   }
 
   if (type === M.TTS_PAUSE || type === M.TTS_RESUME || type === M.TTS_CANCEL) {
-    (async function () {
-      try {
-        const offType = type === M.TTS_PAUSE ? M.OFFSCREEN_TTS_PAUSE
-          : type === M.TTS_RESUME ? M.OFFSCREEN_TTS_RESUME : M.OFFSCREEN_TTS_CANCEL;
-        await enqueueOffscreenCommand(function () {
-          return sendToOffscreen({ type: offType, tabId: sender.tab && sender.tab.id });
-        });
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: serializeError(err) });
-      }
-    })();
-    return true;
+    return respondAsync(sendResponse, async function () {
+      const offType = type === M.TTS_PAUSE ? M.OFFSCREEN_TTS_PAUSE
+        : type === M.TTS_RESUME ? M.OFFSCREEN_TTS_RESUME : M.OFFSCREEN_TTS_CANCEL;
+      await enqueueOffscreenCommand(function () {
+        return sendToOffscreen({ type: offType, tabId: senderTabId });
+      });
+      return { ok: true };
+    });
   }
 
   if (type === M.TTS_GET_VOICES) {
-    (async function () {
-      try {
-        const res = await sendToOffscreen({ type: M.OFFSCREEN_GET_VOICES });
-        sendResponse({ ok: true, voices: (res && res.voices) || [] });
-      } catch (err) {
-        sendResponse({ ok: false, error: serializeError(err), voices: [] });
-      }
-    })();
-    return true;
+    return respondAsync(sendResponse, async function () {
+      const res = await sendToOffscreen({ type: M.OFFSCREEN_GET_VOICES });
+      return { ok: true, voices: (res && res.voices) || [] };
+    }, function (err) {
+      return { ok: false, error: serializeError(err), voices: [] };
+    });
   }
 
   if (type === M.START_ASR || type === M.START_ASR_WITH_STREAM) {
-    (async function () {
-      const tabId = sender.tab && sender.tab.id != null ? sender.tab.id : message.tabId;
+    return respondAsync(sendResponse, async function () {
+      const tabId = senderTabId != null ? senderTabId : message.tabId;
       const meta = {
         captureId: message.captureId,
         baseVideoTime: message.baseVideoTime,
@@ -425,7 +426,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         if (tabId == null) throw { code: 'asr_capture_failed', message: '找不到当前标签页' };
         const streamId = type === M.START_ASR_WITH_STREAM ? message.streamId : null;
         const usedStreamId = await startAsrCapture(tabId, meta, streamId);
-        sendResponse({ ok: true, streamId: usedStreamId });
+        return { ok: true, streamId: usedStreamId };
       } catch (err) {
         const code = (err && err.code) || 'asr_capture_failed';
         const messageText = (err && err.message) || String(err);
@@ -433,49 +434,38 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         if (tabId != null) {
           sendToTab(tabId, { type: M.ASR_ERROR, tabId: tabId, captureId: meta.captureId, error: error, fatal: true });
         }
-        sendResponse({ ok: false, error: error });
+        return { ok: false, error: error };
       }
-    })();
-    return true;
+    });
   }
 
   if (type === M.STOP_ASR) {
-    (async function () {
-      const tabId = sender.tab && sender.tab.id != null ? sender.tab.id : message.tabId;
-      try {
-        stopAsrQueue(tabId);
-        if (await hasOffscreenDocument()) {
-          await sendToOffscreen({ type: M.OFFSCREEN_STOP_CAPTURE, tabId: tabId });
-        }
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: serializeError(err) });
+    return respondAsync(sendResponse, async function () {
+      const tabId = senderTabId != null ? senderTabId : message.tabId;
+      stopAsrQueue(tabId);
+      if (await hasOffscreenDocument()) {
+        await sendToOffscreen({ type: M.OFFSCREEN_STOP_CAPTURE, tabId: tabId });
       }
-    })();
-    return true;
+      return { ok: true };
+    });
   }
 
   if (type === M.ASR_RESET || type === M.ASR_SET_ACTIVE) {
-    (async function () {
-      const tabId = sender.tab && sender.tab.id != null ? sender.tab.id : message.tabId;
-      try {
-        if (type === M.ASR_RESET) stopAsrQueue(tabId);
-        await enqueueOffscreenCommand(function () {
-          return sendToOffscreen({
-            type: type === M.ASR_RESET ? M.OFFSCREEN_ASR_RESET : M.OFFSCREEN_ASR_SET_ACTIVE,
-            tabId: tabId,
-            captureId: message.captureId,
-            baseVideoTime: message.baseVideoTime,
-            rate: message.rate,
-            active: message.active
-          });
+    return respondAsync(sendResponse, async function () {
+      const tabId = senderTabId != null ? senderTabId : message.tabId;
+      if (type === M.ASR_RESET) stopAsrQueue(tabId);
+      await enqueueOffscreenCommand(function () {
+        return sendToOffscreen({
+          type: type === M.ASR_RESET ? M.OFFSCREEN_ASR_RESET : M.OFFSCREEN_ASR_SET_ACTIVE,
+          tabId: tabId,
+          captureId: message.captureId,
+          baseVideoTime: message.baseVideoTime,
+          rate: message.rate,
+          active: message.active
         });
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: serializeError(err) });
-      }
-    })();
-    return true;
+      });
+      return { ok: true };
+    });
   }
 
   // ---- Offscreen -> background ----

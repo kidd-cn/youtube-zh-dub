@@ -36,7 +36,7 @@
 
 - **开启中文配音**：点击播放器控制栏灰色的“译”按钮，或在 popup 打开“中文配音总开关”。首次成功开启后会记住偏好；之后打开英文视频会自动开启。**如果刷新页面后按钮已经变成转圈或“中”，说明已在自动准备/配音中，此时不要再点按钮**（再点会切回原声）；只有灰色“译”才需要点击。
 - **切回原声**：再次点击控制栏按钮，或在 popup 打开“切回原声”。手动切回后保持原声，直到再次点回中文配音。
-- **Key 保存与诊断**：popup 的“已保存 Key”状态直接来自 `chrome.storage.local` 回读，并同时显示当前页面是否已读取到 Key；保存或修改后 content script 会立刻从存储重新读取（无需刷新，页面未响应时再刷新）。错误记录会显示错误码、HTTP 状态与智谱返回的详情；“测试 Key”会真实发送一次极短的翻译请求。
+- **Key 保存与诊断**：popup 的“已保存 Key”状态直接来自 `chrome.storage.local` 回读，并同时显示当前页面是否已读取到 Key；下方还会显示“后台服务：已就绪 · vX.Y.Z”并校验 popup 与 service worker 版本一致。若显示“后台服务未就绪/版本不一致”，请在 `chrome://extensions/` 点击“重新加载”本扩展（只刷新页面不够）。保存或修改后 content script 会立刻从存储重新读取（无需刷新，页面未响应时再刷新）。错误记录会显示错误码、HTTP 状态与智谱返回的详情；“测试 Key”会真实发送一次 15 秒超时的极短翻译请求，并映射 401/403/404/429/网络失败/超时等可读错误。
 - **字幕模式**：按钮转圈表示正在抓取字幕后首句翻译/合成；第一句开始播放后按钮变亮。popup 显示“字幕 · 人工 / 字幕 · 自动”、当前中文句子及英文原文。
 - **ASR 备用**：无英文字幕时自动尝试捕获标签页音频。由于 Chrome `activeTab` 限制，自动捕获可能被拒绝；此时控制栏感叹号、popup 出现“启用 ASR 备用”按钮。点击扩展图标打开 popup 后点该按钮即可授权（每次需要授权的页面按提示操作）。
 - **设置**：popup 中可设置中文音色（列出系统可用中文语音）、基础语速（0.5x–1.3x）、ASR 备用开关、清空翻译缓存。
@@ -63,7 +63,8 @@ src/content/content.{js,css}      页面主流程、控制栏按钮、播放器�
 src/popup/popup.{html,css,js}     扩展 popup UI
 scripts/verify-youtube-captions.js 真实 YouTube 字幕抓取验证脚本
 scripts/verify-chrome-tts.js      Chrome speechSynthesis 无头探测脚本
-tests/*.test.js                   Node 内置 test runner 单元测试（65 个用例）
+scripts/verify-extension-messaging.js Headless Chrome 扩展消息链路验证（PING + TEST_API_KEY 成功/失败）
+tests/*.test.js                   Node 内置 test runner 单元测试（66 个用例）
 tests/fixtures/                   字幕与翻译响应 fixture
 ```
 
@@ -76,7 +77,7 @@ tests/fixtures/                   字幕与翻译响应 fixture
 ## 测试与验证
 
 ```bash
-# 1) 单元测试（65 个用例：字幕解析/合并、翻译 API 与重试、ASR WAV/分段、TTS、排播、30 分钟长跑、20 次暂停/拖动/切原声循环、设置、API Key 清洗/脱敏）
+# 1) 单元测试（66 个用例：字幕解析/合并、翻译 API 与重试/超时、ASR WAV/分段、TTS、排播、30 分钟长跑、20 次暂停/拖动/切原声循环、设置、API Key 清洗/脱敏）
 npm test
 
 # 2) 真实网络验证：IOS InnerTube 元数据 + 英文人工/自动字幕 XML/JSON3 可抓取（5 个样本视频）
@@ -87,6 +88,9 @@ node scripts/verify-youtube-captions.js aircAruvnKk
 # 3) 本机 Chrome speechSynthesis 探测（中文音色列表、pause/resume/cancel 状态；需要本机安装 Chrome）
 npm run verify:tts
 # 可选：CHROME_PATH="/path/to/Chrome" node scripts/verify-chrome-tts.js
+
+# 4) Headless Chrome 扩展消息链路（PING 版本握手 + TEST_API_KEY 成功/401/404/429/网络失败/超时/缺 Key；不需要真实 Key）
+npm run verify:messaging
 ```
 
 `npm test` 仅覆盖纯逻辑与模拟时钟，**不能**替代真实 YouTube + 真实 GLM Key + 真实扬声器/标签页捕获的手动端到端验收。当前仓库环境没有可用的智谱 API Key，也没有真实音频输出设备，因此真实翻译/ASR 计费调用、真实出声与 `onend` 时长、tabCapture 音频路由需要在桌面 Chrome 中按下面清单手动确认。
@@ -108,7 +112,7 @@ npm run verify:tts
    - 无英文字幕视频 + ASR 开：自动尝试捕获；若控制栏感叹号且 popup 出现“启用 ASR 备用”，点击扩展图标后点该按钮授权，观察分段识别、翻译、中文朗读。
    - 无英文字幕视频 + ASR 关：控制栏感叹号，popup 提示“该视频不支持”。
 7. **错误与降级（§8）**：
-   - Key 未填或 401：控制栏感叹号，popup 提示填写/检查 Key。先看 popup “已保存 Key”是“是/否”以及“当前页面已读取”；点“测试 Key”应显示通过，或显示带 `code`、`HTTP 状态`、智谱详情的失败原因。填入有效 Key 保存后当前页面会自动继续；若刷新后按钮已是转圈/“中”，不要再次点击，否则会切回原声。
+   - Key 未填或 401：控制栏感叹号，popup 提示填写/检查 Key。先看 popup “已保存 Key”是“是/否”以及“当前页面已读取”，并确认“后台服务：已就绪 · vX.Y.Z”与界面版本一致；点“测试 Key”应显示通过，或显示带 `code`、`HTTP 状态`、智谱详情的失败原因（401/403/404/429/网络失败/15 秒超时）。如果看到“扩展后台服务未响应（code=messaging）”，通常表示扩展代码更新后 service worker 未重载或浏览器休眠了后台，请到 `chrome://extensions/` 重新加载扩展并刷新页面。填入有效 Key 保存后当前页面会自动继续；若刷新后按钮已是转圈/“中”，不要再次点击，否则会切回原声。
    - 网络失败/限流：自动重试 2 次后跳过该句并写入 popup 错误记录，不中断整条播放。
    - TTS 失败：不静默卡住，界面提示，可点击“切回原声”或控制栏按钮回到原声。
    - 字幕抓取失败：按无字幕处理，走 ASR 备用或提示不支持。

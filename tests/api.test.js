@@ -64,18 +64,27 @@ test('parseTranslationResponse handles string, array content, empty and cleans f
   assert.equal(A.parseTranslationResponse({ choices: [] }), '');
 });
 
-test('classifyHttpError classifies auth/rate-limit/server/other and extracts detail', () => {
+test('classifyHttpError classifies auth/forbidden/not-found/rate-limit/server/other with readable messages', () => {
   const auth = A.classifyHttpError(401, '{"error":{"message":"invalid api key"}}');
   assert.equal(auth.code, 'auth');
   assert.equal(auth.retryable, false);
   assert.match(auth.message, /401/);
+  assert.match(auth.message, /invalid api key/);
   assert.equal(auth.detail, 'invalid api key');
   const forbidden = A.classifyHttpError(403, 'nope');
   assert.equal(forbidden.code, 'auth');
   assert.equal(forbidden.retryable, false);
+  assert.match(forbidden.message, /403/);
+  assert.match(forbidden.message, /权限|欠费|账户/);
+  const notFound = A.classifyHttpError(404, '{"error":{"message":"model not found"}}');
+  assert.equal(notFound.code, 'not_found');
+  assert.equal(notFound.retryable, false);
+  assert.match(notFound.message, /404/);
+  assert.equal(notFound.detail, 'model not found');
   const rate = A.classifyHttpError(429, 'slow down');
   assert.equal(rate.code, 'rate_limit');
   assert.equal(rate.retryable, true);
+  assert.match(rate.message, /429/);
   const server = A.classifyHttpError(503, '<html>oops</html>');
   assert.equal(server.code, 'server');
   assert.equal(server.retryable, true);
@@ -259,10 +268,12 @@ test('transcribeAudio rejects missing key, empty audio, oversize audio and retri
   assert.equal(attempts, 3);
 });
 
-test('fetchWithTimeout maps network failures and timeouts to retryable GlmApiError', async () => {
+test('fetchWithTimeout maps network failures and timeouts to readable retryable GlmApiError', async () => {
+  assert.equal(C.TRANSLATE_TIMEOUT_MS, 15000);
+  assert.equal(C.TEST_API_KEY_TIMEOUT_MS, 15000);
   await assert.rejects(
     () => A.fetchWithTimeout('https://example.invalid', {}, 100, async () => { throw new TypeError('offline'); }),
-    (e) => e.code === 'network' && e.retryable === true
+    (e) => e.code === 'network' && e.retryable === true && /open\.bigmodel\.cn/.test(e.message) && /offline/.test(e.message)
   );
   await assert.rejects(
     () => A.fetchWithTimeout('https://example.invalid', {}, 20, (url, opts) => new Promise((resolve, reject) => {
@@ -272,6 +283,30 @@ test('fetchWithTimeout maps network failures and timeouts to retryable GlmApiErr
         reject(err);
       });
     })),
-    (e) => e.code === 'timeout' && e.retryable === true
+    (e) => e.code === 'timeout' && e.retryable === true && /秒/.test(e.message)
   );
+});
+
+test('withHardTimeout bounds stalled response bodies and translateText maps stalled body to timeout', async () => {
+  let attempts = 0;
+  const stalledBodyFetch = async () => {
+    attempts++;
+    return {
+      ok: true,
+      status: 200,
+      async text() { return ''; },
+      json() { return new Promise(() => {}); }
+    };
+  };
+  await assert.rejects(
+    () => A.translateText({
+      apiKey: 'k',
+      text: 'Hi',
+      timeoutMs: 30,
+      retryCount: 0,
+      fetchImpl: stalledBodyFetch
+    }),
+    (e) => e.code === 'timeout' && e.retryable === true && /超时/.test(e.message)
+  );
+  assert.equal(attempts, 1);
 });
