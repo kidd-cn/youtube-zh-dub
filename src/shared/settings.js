@@ -11,7 +11,9 @@
     const defaults = Object.assign({}, C.DEFAULT_SETTINGS, base || {});
     const src = input && typeof input === 'object' ? input : {};
     const out = Object.assign({}, defaults);
-    if (typeof src.apiKey === 'string') out.apiKey = src.apiKey.trim();
+    if (typeof src.apiKey === 'string') {
+      out.apiKey = U.normalizeApiKey ? U.normalizeApiKey(src.apiKey) : src.apiKey.trim();
+    }
     if (typeof src.enabledPreference === 'boolean') out.enabledPreference = src.enabledPreference;
     if (typeof src.voiceName === 'string') out.voiceName = src.voiceName.trim();
     if (src.baseRate != null && Number.isFinite(Number(src.baseRate))) {

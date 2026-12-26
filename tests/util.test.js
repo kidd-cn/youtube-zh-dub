@@ -43,6 +43,23 @@ test('estimateTtsDurationSec scales with rate and text length', () => {
   assert.ok(U.estimateTtsDurationSec('hello world', 1) > 0.3);
 });
 
+test('normalizeApiKey cleans pasted keys and describeApiKey masks them', () => {
+  assert.equal(U.normalizeApiKey(''), '');
+  assert.equal(U.normalizeApiKey('  abc.def  '), 'abc.def');
+  assert.equal(U.normalizeApiKey('\u200babc.def\ufeff\n'), 'abc.def');
+  assert.equal(U.normalizeApiKey('Bearer abc.def'), 'abc.def');
+  assert.equal(U.normalizeApiKey('  "Bearer abc.def"  '), 'abc.def');
+  assert.equal(U.normalizeApiKey('API Key：abc.def'), 'abc.def');
+  assert.equal(U.normalizeApiKey('abc.\ndef'), 'abc.def');
+  const longKey = 'abcd1234efgh5678ijkl';
+  const info = U.describeApiKey('  ' + longKey + '  ');
+  assert.deepEqual(info, { present: true, length: 20, masked: 'abcd…ijkl（长度 20）' });
+  assert.equal(U.describeApiKey('').present, false);
+  assert.equal(U.describeApiKey('short').masked, '长度 5');
+  assert.ok(!info.masked.includes('1234efgh'));
+  assert.equal(U.describeApiKey('  \u200b  ').present, false);
+});
+
 test('language code + error helpers', () => {
   assert.equal(U.isEnglishLanguageCode('en'), true);
   assert.equal(U.isEnglishLanguageCode('en-US'), true);

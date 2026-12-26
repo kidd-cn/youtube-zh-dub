@@ -151,8 +151,9 @@
   }
 
   async function translateText(input) {
-    const apiKey = String((input && input.apiKey) || '').trim();
-    if (!apiKey) throw authError('未填写 GLM API Key，请在扩展 popup 中填写');
+    const rawKey = String((input && input.apiKey) || '');
+    const apiKey = U.normalizeApiKey ? U.normalizeApiKey(rawKey) : rawKey.trim();
+    if (!apiKey) throw authError('未填写 GLM API Key，请在扩展 popup 中填写并保存');
     const model = input.model || C.TRANSLATION_MODEL || 'glm-4.7-flash';
     const endpoint = input.endpoint || C.TRANSLATION_ENDPOINT;
     const requestBody = buildTranslationRequestBody({
@@ -219,8 +220,9 @@
   }
 
   async function transcribeAudio(input) {
-    const apiKey = String((input && input.apiKey) || '').trim();
-    if (!apiKey) throw authError('未填写 GLM API Key，请在扩展 popup 中填写');
+    const rawKey = String((input && input.apiKey) || '');
+    const apiKey = U.normalizeApiKey ? U.normalizeApiKey(rawKey) : rawKey.trim();
+    if (!apiKey) throw authError('未填写 GLM API Key，请在扩展 popup 中填写并保存');
     const endpoint = input.endpoint || C.ASR_ENDPOINT;
     const model = input.model || C.ASR_MODEL || 'glm-asr-2512';
     const bytes = input.bytes || base64ToUint8Array(input.wavBase64 || '');

@@ -6,6 +6,7 @@
   const $ = function (id) { return document.getElementById(id); };
 
   let settings = Object.assign({}, Y.DEFAULT_SETTINGS);
+  let settingsLoadError = '';
   let tabId = null;
   let tabUrl = '';
   let lastState = null;
@@ -57,12 +58,52 @@
     }
   }
 
+  function apiKeyInfo(value) {
+    if (Y.describeApiKey) return Y.describeApiKey(value);
+    const key = String(value || '').trim();
+    if (!key) return { present: false, length: 0, masked: '' };
+    return {
+      present: true,
+      length: key.length,
+      masked: key.length >= 12 ? key.slice(0, 4) + '…' + key.slice(-4) + '（长度 ' + key.length + '）' : '长度 ' + key.length
+    };
+  }
+
+  function renderApiKeyStatus() {
+    const el = $('key-status');
+    if (!el) return;
+    if (settingsLoadError) {
+      el.className = 'key-status err';
+      el.textContent = '读取/保存本地设置失败：' + settingsLoadError;
+      return;
+    }
+    const info = apiKeyInfo(settings.apiKey);
+    let text = info.present ? '已保存 Key：是 · ' + info.masked : '已保存 Key：否（未检测到）';
+    let cls = info.present ? 'key-status ok' : 'key-status warn';
+    if (lastState && typeof lastState.hasApiKey === 'boolean') {
+      if (info.present && !lastState.hasApiKey) {
+        text += ' · 当前页面尚未读取到（已发送同步，请刷新页面）';
+        cls = 'key-status err';
+      } else if (!info.present && lastState.hasApiKey) {
+        text += ' · 当前页面缓存中仍有旧 Key（刷新页面后清除）';
+        cls = 'key-status warn';
+      } else {
+        text += ' · 当前页面已读取：' + (lastState.hasApiKey ? '是' : '否');
+      }
+    } else if (lastState === null) {
+      text += ' · 当前未检测到 YouTube 视频页';
+    }
+    el.className = cls;
+    el.textContent = text;
+  }
+
   function renderSettings() {
     $('input-apikey').value = settings.apiKey || '';
     $('toggle-asr').checked = settings.asrFallbackEnabled !== false;
     const rate = Number(settings.baseRate) || 1;
     $('range-rate').value = String(rate);
     $('rate-value').textContent = rate.toFixed(2) + 'x';
+    renderApiKeyStatus();
   }
 
   function showNote(el, text, isErr) {
@@ -74,8 +115,12 @@
   async function saveSettings(partial) {
     try {
       settings = await Y.saveSettings(partial);
+      settingsLoadError = '';
+      renderApiKeyStatus();
       return settings;
     } catch (e) {
+      settingsLoadError = String((e && e.message) || e);
+      renderApiKeyStatus();
       return settings;
     }
   }
@@ -152,6 +197,7 @@
     if (document.activeElement !== orig) orig.checked = !!s.manualOriginal;
 
     renderErrors(s.errors || []);
+    renderApiKeyStatus();
   }
 
   function renderErrors(errors) {
@@ -170,11 +216,23 @@
       const e = items[i];
       const row = document.createElement('div');
       row.className = 'error-item';
+      const line = document.createElement('div');
       const time = document.createElement('span');
       time.className = 'error-time';
       time.textContent = fmtTime(e.time);
-      row.appendChild(time);
-      row.appendChild(document.createTextNode(e.message || e.code || '未知错误'));
+      line.appendChild(time);
+      line.appendChild(document.createTextNode(e.message || e.code || '未知错误'));
+      row.appendChild(line);
+      const metaParts = [];
+      if (e.code && e.code !== 'error') metaParts.push('code=' + e.code);
+      if (e.status) metaParts.push('HTTP ' + e.status);
+      if (e.detail) metaParts.push(String(e.detail).replace(/\s+/g, ' ').slice(0, 300));
+      if (metaParts.length) {
+        const meta = document.createElement('div');
+        meta.className = 'error-meta';
+        meta.textContent = metaParts.join(' · ');
+        row.appendChild(meta);
+      }
       list.appendChild(row);
     }
   }
@@ -193,6 +251,7 @@
     $('toggle-total').checked = false;
     $('toggle-original').checked = false;
     renderErrors([]);
+    renderApiKeyStatus();
   }
 
   async function pollState() {
@@ -307,17 +366,71 @@
     });
 
     const saveKey = async function () {
-      const val = $('input-apikey').value.trim();
+      const btn = $('btn-save-key');
+      const raw = $('input-apikey').value;
+      const val = Y.normalizeApiKey ? Y.normalizeApiKey(raw) : raw.trim();
       $('input-apikey').value = val;
-      settings = await saveSettings({ apiKey: val });
-      showNote($('key-note'), val ? '已保存到本机（chrome.storage.local）' : '已清空 Key', !val);
-      await sendTab({ type: M.SETTINGS_CHANGED });
-      setTimeout(function () { showNote($('key-note'), '', false); }, 2400);
-      pollState();
+      btn.disabled = true;
+      try {
+        await Y.saveSettings({ apiKey: val });
+        // Read back from storage instead of trusting an in-memory object: only report
+        // success when the value is actually persisted.
+        const verified = await Y.getSettings();
+        const actual = Y.normalizeApiKey ? Y.normalizeApiKey(verified.apiKey) : String(verified.apiKey || '').trim();
+        if (actual !== val) throw new Error('写入后回读不一致，请重试');
+        settings = verified;
+        settingsLoadError = '';
+        renderApiKeyStatus();
+        const info = apiKeyInfo(val);
+        showNote($('key-note'), val ? '已保存并校验：' + info.masked : '已清空 Key', !val);
+        await sendTab({ type: M.SETTINGS_CHANGED });
+        await pollState();
+        renderApiKeyStatus();
+        setTimeout(function () { showNote($('key-note'), '', false); }, 2800);
+      } catch (e) {
+        const msg = String((e && e.message) || e);
+        settingsLoadError = msg;
+        renderApiKeyStatus();
+        showNote($('key-note'), '保存失败：' + msg, true);
+      } finally {
+        btn.disabled = false;
+      }
     };
     $('btn-save-key').addEventListener('click', saveKey);
     $('input-apikey').addEventListener('keydown', function (e) {
       if (e.key === 'Enter') { e.preventDefault(); saveKey(); }
+    });
+
+    $('btn-test-key').addEventListener('click', async function () {
+      const btn = $('btn-test-key');
+      const inputVal = Y.normalizeApiKey ? Y.normalizeApiKey($('input-apikey').value) : $('input-apikey').value.trim();
+      const savedVal = Y.normalizeApiKey ? Y.normalizeApiKey(settings.apiKey) : String(settings.apiKey || '').trim();
+      if (inputVal !== savedVal) {
+        showNote($('key-note'), '输入框里的 Key 尚未保存，请先点击“保存”再测试', true);
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = '测试中…';
+      try {
+        const resp = await sendBackground({ type: M.TEST_API_KEY });
+        if (resp && resp.ok) {
+          showNote($('key-note'), 'Key 测试通过：已成功调用 GLM 翻译接口', false);
+        } else {
+          const err = (resp && resp.error) || { code: 'unknown', message: '未知错误' };
+          const meta = [];
+          if (err.code) meta.push('code=' + err.code);
+          if (err.status) meta.push('HTTP ' + err.status);
+          if (err.detail) meta.push(String(err.detail).replace(/\s+/g, ' ').slice(0, 240));
+          showNote($('key-note'), 'Key 测试失败：' + (err.message || '未知错误') + (meta.length ? '（' + meta.join(' · ') + '）' : ''), true);
+        }
+        await pollState();
+        renderApiKeyStatus();
+      } catch (e) {
+        showNote($('key-note'), 'Key 测试失败：' + String((e && e.message) || e), true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '测试 Key';
+      }
     });
 
     $('select-voice').addEventListener('change', async function (e) {
@@ -366,8 +479,10 @@
   async function init() {
     try {
       settings = await Y.getSettings();
+      settingsLoadError = '';
     } catch (e) {
       settings = Object.assign({}, Y.DEFAULT_SETTINGS);
+      settingsLoadError = String((e && e.message) || e);
     }
     renderSettings();
     bindEvents();

@@ -339,6 +339,29 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     return true;
   }
 
+  if (type === M.TEST_API_KEY) {
+    (async function () {
+      try {
+        const settings = await U.getSettings();
+        if (!settings.apiKey) {
+          const err = U.authError('未填写 GLM API Key，请在扩展 popup 中填写并保存');
+          sendResponse({ ok: false, error: serializeError(err) });
+          return;
+        }
+        const translation = await U.translateText({
+          apiKey: settings.apiKey,
+          text: 'Hello, this is a connection test.',
+          title: 'API Key connection test',
+          description: ''
+        });
+        sendResponse({ ok: true, translation: translation });
+      } catch (err) {
+        sendResponse({ ok: false, error: serializeError(err) });
+      }
+    })();
+    return true;
+  }
+
   if (type === M.TTS_SPEAK) {
     (async function () {
       try {

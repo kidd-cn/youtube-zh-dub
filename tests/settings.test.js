@@ -16,6 +16,8 @@ test('sanitizeSettings applies defaults and clamps baseRate', () => {
   assert.equal(s2.asrFallbackEnabled, false);
   assert.equal(S.sanitizeSettings({ baseRate: 0.1 }).baseRate, C.MIN_RATE);
   assert.equal(S.sanitizeSettings({ baseRate: 'not-a-number' }).baseRate, 1);
+  assert.equal(S.sanitizeSettings({ apiKey: '  Bearer abc.def  ' }).apiKey, 'abc.def');
+  assert.equal(S.sanitizeSettings({ apiKey: '\u200b \n' }).apiKey, '');
   assert.equal(S.sanitizeSettings({ apiKey: 123 }).apiKey, '');
   assert.equal(S.sanitizeSettings({ enabledPreference: 'yes' }).enabledPreference, false);
 });

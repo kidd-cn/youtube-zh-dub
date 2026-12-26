@@ -128,4 +128,15 @@ test('detectVideoLanguage identifies non-English by tracks or CJK title heuristi
   assert.equal(Y.detectVideoLanguage([], '中文标题 测试'), 'non-en');
   assert.equal(Y.detectVideoLanguage([], 'How CPUs work'), 'unknown');
   assert.equal(Y.detectVideoLanguage([], ''), 'unknown');
+  // Chinese title / bilingual (zh-TW) manual track + English auto captions: English speech video.
+  assert.equal(Y.detectVideoLanguage([
+    { languageCode: 'zh-TW', vssId: '.zh-TW.GQiDQXhIZIs' },
+    { languageCode: 'en', kind: 'asr', vssId: 'a.en' }
+  ], '吳恩達：你最大的風險不是被 AI 取代｜雙語字幕'), 'en');
+  const bilingual = Y.selectEnglishTrack([
+    { languageCode: 'zh-TW', vssId: '.zh-TW.GQiDQXhIZIs', baseUrl: 'zh' },
+    { languageCode: 'en', kind: 'asr', vssId: 'a.en', baseUrl: 'en-auto' }
+  ]);
+  assert.equal(bilingual.kind, 'asr');
+  assert.equal(bilingual.track.baseUrl, 'en-auto');
 });

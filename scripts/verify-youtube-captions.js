@@ -20,7 +20,9 @@ const SAMPLES = [
   { id: 'dQw4w9WgXcQ', title: 'Rick Astley - Never Gonna Give You Up', expectEnglish: true },
   { id: 'M7lc1UVf-VE', title: 'YouTube Developers Live: Embedded Web Player', expectEnglish: true },
   { id: '8aGhZQkoFbQ', title: 'What the heck is the event loop anyway?', expectEnglish: true },
-  { id: '9bZkp7q19f0', title: 'PSY - GANGNAM STYLE', expectEnglish: false }
+  { id: '9bZkp7q19f0', title: 'PSY - GANGNAM STYLE', expectEnglish: false },
+  // Chinese title + bilingual zh-TW manual track, but English speech + en auto captions.
+  { id: 'zzoiYL2m4cw', title: '吳恩達：你最大的風險不是被 AI 取代', expectEnglish: true }
 ];
 
 async function fetchWithTimeout(url, options, ms) {

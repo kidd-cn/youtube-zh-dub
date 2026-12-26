@@ -111,6 +111,28 @@
     return /^en(?:[-_]|$)/i.test(String(code || ''));
   }
 
+  // GLM keys are usually pasted from a console/chat; strip wrappers, invisible chars and
+  // line-wrap whitespace that otherwise cause confusing 401s.
+  function normalizeApiKey(value) {
+    let s = String(value == null ? '' : value)
+      .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+      .trim();
+    s = s.replace(/^(?:api\s*key|key)\s*[:：]\s*/i, '').trim();
+    s = s.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
+    s = s.replace(/^bearer\s+/i, '').trim();
+    s = s.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
+    return s.replace(/\s+/g, '');
+  }
+
+  function describeApiKey(value) {
+    const key = normalizeApiKey(value);
+    if (!key) return { present: false, length: 0, masked: '' };
+    const masked = key.length >= 12
+      ? key.slice(0, 4) + '…' + key.slice(-4) + '（长度 ' + key.length + '）'
+      : '长度 ' + key.length;
+    return { present: true, length: key.length, masked: masked };
+  }
+
   function makeError(code, message, extra) {
     return Object.assign({ code: code || 'error', message: message || '未知错误' }, extra || {});
   }
@@ -140,6 +162,8 @@
     cleanTranslation: cleanTranslation,
     estimateTtsDurationSec: estimateTtsDurationSec,
     isEnglishLanguageCode: isEnglishLanguageCode,
+    normalizeApiKey: normalizeApiKey,
+    describeApiKey: describeApiKey,
     makeError: makeError,
     formatDurationMs: formatDurationMs,
     nextLocalId: nextLocalId

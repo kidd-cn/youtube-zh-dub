@@ -237,7 +237,7 @@
     if (status === 'error') {
       return '中文配音出错：' + (state.message || '未知错误') + '（错误详情见扩展 popup）';
     }
-    if (status === 'loading') return '中文配音：准备中…';
+    if (status === 'loading') return '中文配音：准备中（点击取消并切回原声）';
     if (status === 'active') return '中文配音：开（点击切回原声）';
     if (state.nonEnglish) return '非英文视频（点击仍要强制开启）';
     if (state.manualOriginal) return '原声（已手动切回，点击切回中文配音）';
@@ -420,6 +420,10 @@
       return;
     }
 
+    // Read storage fresh before the auth preflight. This avoids a stale empty key in the
+    // content script if a popup save happened while storage events/messages were missed.
+    await reloadSettingsFromStorage();
+    if (sid !== session) return;
     if (!hasApiKey()) {
       setFatalError('auth', '未填写 GLM API Key，请在扩展 popup 中填写并保存');
       return;
@@ -442,6 +446,9 @@
     if (sid !== session) return;
 
     if (chosen) {
+      // Only persist "enabled" after the key preflight and caption path succeeded. A failed
+      // first click (e.g. missing key) should not auto-start/toggle off after a reload.
+      saveEnabledPreference(true);
       startCaptions(chosen.units, chosen.kind);
       return;
     }
@@ -451,11 +458,24 @@
       setUnsupported();
       return;
     }
+    saveEnabledPreference(true);
     startAsr();
   }
 
+  async function reloadSettingsFromStorage() {
+    try {
+      const next = await Y.getSettings();
+      settings = next;
+      if (scheduler) scheduler.setBaseRate(settings.baseRate);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function hasApiKey() {
-    return !!String(settings.apiKey || '').trim();
+    const raw = String(settings.apiKey || '');
+    return !!(Y.normalizeApiKey ? Y.normalizeApiKey(raw) : raw.trim());
   }
 
   function setUnsupported() {
@@ -645,7 +665,6 @@
     state.manualOriginal = false;
     if (!state.totalEnabled) {
       state.totalEnabled = true;
-      saveEnabledPreference(true);
     }
     if (state.isNonEnglish && !state.forceThisVideo) {
       state.nonEnglish = true;
@@ -662,6 +681,7 @@
     broadcastState();
 
     if (state.mode === MODE.CAPTIONS && scheduler && scheduler.units.length) {
+      saveEnabledPreference(true);
       translationState = makeTranslationState();
       for (let i = 0; i < scheduler.units.length; i++) {
         const u = scheduler.units[i];
@@ -682,6 +702,7 @@
       return;
     }
     if (state.mode === MODE.ASR) {
+      saveEnabledPreference(true);
       startAsr();
       return;
     }
@@ -697,7 +718,6 @@
     if (!state.videoId) return;
     if (!state.totalEnabled) {
       state.totalEnabled = true;
-      saveEnabledPreference(true);
     }
     state.fatal = null;
     state.asrNeedsGesture = false;
@@ -750,7 +770,6 @@
       state.manualOriginal = false;
       state.forceThisVideo = true;
       state.nonEnglish = false;
-      saveEnabledPreference(true);
       activateCurrentPipeline();
       return;
     }
@@ -816,7 +835,6 @@
       return;
     }
     state.totalEnabled = true;
-    saveEnabledPreference(true);
     activateCurrentPipeline();
   }
 
@@ -888,7 +906,8 @@
   function handleAuthFatal(error) {
     if (state.fatal && state.fatal.code === 'auth') return;
     setFatalError('auth', (error && error.message) || 'GLM API Key 未填写或无效（401），请在扩展 popup 中填写/检查 Key', {
-      status: error && error.status
+      status: error && error.status,
+      detail: error && error.detail
     });
   }
 
