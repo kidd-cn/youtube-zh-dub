@@ -37,7 +37,8 @@
   });
 
   const edgeTts = new Y.EdgeSpeechTTS({
-    onEvent: function (ev) { dual._handleEdgeEvent(ev); }
+    onEvent: function (ev) { dual._handleEdgeEvent(ev); },
+    onSocketDiagnostic: function (entry) { console.info('[YTZH Edge WS]', entry); }
   });
 
   const dual = new Y.DualTTSProvider({

@@ -257,6 +257,7 @@ class FakeWebSocket {
   messageText(t) { if (this.onmessage) this.onmessage({ data: t }); }
   messageBinary(buf) { if (this.onmessage) this.onmessage({ data: buf }); }
   fail() { if (this.onerror) this.onerror({ message: 'ws error' }); }
+  closeWith(code, reason) { this.readyState = 3; if (this.onclose) this.onclose({ code: code, reason: reason }); }
 }
 FakeWebSocket.instances = [];
 
@@ -332,6 +333,23 @@ test('EdgeSpeechTTS endpoint fallback: first endpoint failure tries the second',
   await flush();
   await flush();
   assert.ok(FakeAudio.instances.length >= 1);
+});
+
+test('EdgeSpeechTTS diagnostics expose sanitized endpoint lifecycle metadata only', async () => {
+  FakeWebSocket.instances = [];
+  const diagnostics = [];
+  const { tts } = makeEdgeTts({ onSocketDiagnostic: (entry) => diagnostics.push(entry) });
+  tts.speak({ id: 'diag', text: '句子。', rate: 1 });
+  const first = FakeWebSocket.instances[0];
+  first.fail();
+  await flush();
+  const second = FakeWebSocket.instances[1];
+  second.closeWith(1006, 'handshake blocked');
+  assert.deepEqual(diagnostics.map((d) => [d.endpointIndex, d.event]), [[0, 'construct'], [0, 'error'], [1, 'construct'], [1, 'close']]);
+  assert.equal(diagnostics[0].host, 'speech.platform.bing.com');
+  assert.equal(diagnostics[3].closeCode, 1006);
+  assert.equal(diagnostics[3].closeReason, 'handshake blocked');
+  assert.ok(diagnostics.every((d) => !JSON.stringify(d).includes('?') && !JSON.stringify(d).includes('TrustedClientToken')));
 });
 
 test('EdgeSpeechTTS emits pre-start errors for connect/first-audio failures', async () => {

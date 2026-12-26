@@ -655,6 +655,9 @@
       const o = options || {};
       this.id = 'edge-tts';
       this.onEvent = o.onEvent || noop;
+      // Temporary handshake diagnostics: pass a callback to enable; omit in normal builds.
+      // Records endpoint host/index and lifecycle metadata only, never the signed URL.
+      this.onSocketDiagnostic = typeof o.onSocketDiagnostic === 'function' ? o.onSocketDiagnostic : null;
       this.WS = o.WebSocket || (typeof WebSocket !== 'undefined' ? WebSocket : null);
       this.AudioCtor = o.AudioCtor || (typeof Audio !== 'undefined' ? Audio : null);
       // bind: a detached global fetch throws "Illegal invocation" in browsers.
@@ -688,6 +691,21 @@
 
     _emit(id, event, error) {
       try { this.onEvent({ id: id, event: event, error: error || null }); } catch (e) {}
+    }
+
+    _diagnoseSocket(index, endpoint, event, ws, extra) {
+      if (!this.onSocketDiagnostic) return;
+      let host = '';
+      try { host = new URL(endpoint).host; } catch (e) { host = 'invalid-endpoint'; }
+      const record = {
+        endpointIndex: index,
+        host: host,
+        event: event,
+        readyState: ws && Number.isFinite(ws.readyState) ? ws.readyState : null
+      };
+      if (extra && Number.isFinite(extra.code)) record.closeCode = extra.code;
+      if (extra && typeof extra.reason === 'string') record.closeReason = extra.reason.slice(0, 160);
+      try { this.onSocketDiagnostic(record); } catch (e) {}
     }
 
     _clearTimer(s, name) {
@@ -788,15 +806,18 @@
         try {
           ws = new WS(buildEdgeTtsUrl(endpoints[index], Date.now()));
         } catch (e) {
+          self._diagnoseSocket(index, endpoints[index], 'construct-exception', null, { reason: String((e && e.message) || e) });
           tryNextEndpoint('edge-connect-failed', String((e && e.message) || e));
           return;
         }
         state.ws = ws;
         ws.binaryType = 'arraybuffer';
+        self._diagnoseSocket(index, endpoints[index], 'construct', ws);
         self._setTimer(state, 'connect', self.connectTimeoutMs, function () {
           tryNextEndpoint('edge-connect-timeout', 'connect timeout');
         });
         ws.onopen = function () {
+          self._diagnoseSocket(index, endpoints[index], 'open', ws);
           if (state.finished) return;
           self._clearTimer(state, 'connect');
           state.opened = true;
@@ -839,9 +860,11 @@
           }
         };
         ws.onerror = function () {
+          self._diagnoseSocket(index, endpoints[index], 'error', ws);
           tryNextEndpoint('edge-connect-failed', 'websocket error');
         };
         ws.onclose = function (ev) {
+          self._diagnoseSocket(index, endpoints[index], 'close', ws, { code: ev && ev.code, reason: ev && ev.reason });
           if (state.finished) return;
           const code = ev && ev.code;
           if (state.gotAudio) {
