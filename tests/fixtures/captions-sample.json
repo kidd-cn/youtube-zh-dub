@@ -1,0 +1,8 @@
+{
+  "events": [
+    { "tStartMs": 0, "dDurationMs": 1500, "segs": [{ "utf8": "Hello " }, { "utf8": "world." }] },
+    { "tStartMs": 1600, "dDurationMs": 1000, "segs": [{ "utf8": "This is\n" }, { "utf8": "a test." }] },
+    { "tStartMs": 2700, "aAppend": 1, "segs": [{ "utf8": "\n" }] },
+    { "tStartMs": 2800, "dDurationMs": 1800, "segs": [{ "utf8": "&amp; entities work." }] }
+  ]
+}

@@ -1,0 +1,375 @@
+/*
+ * Deterministic dubbing scheduler. No DOM/TTS calls: it decides which unit should be spoken,
+ * at what rate, and asks the host (content script) to translate/speak/pause/stop via callbacks.
+ * This keeps the tricky timing rules testable with a simulated clock.
+ */
+(function (root) {
+  'use strict';
+  const C = root.YTZH && root.YTZH.MAX_RATE ? root.YTZH
+    : (typeof require === 'function' ? require('./constants.js') : {});
+  const U = root.YTZH && root.YTZH.estimateTtsDurationSec ? root.YTZH
+    : (typeof require === 'function' ? require('./util.js') : {});
+
+  function lastStartLE(units, t) {
+    let lo = 0;
+    let hi = units.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (units[mid].start <= t) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return ans;
+  }
+
+  function findUnitIndexAtTime(units, t) {
+    if (!Array.isArray(units) || !units.length) return -1;
+    const idx = lastStartLE(units, t);
+    if (idx < 0) return -1;
+    if (t <= units[idx].end) return idx;
+    return -1;
+  }
+
+  function findPickIndex(units, t, leadSec) {
+    if (!Array.isArray(units) || !units.length) return -1;
+    const idx = lastStartLE(units, t);
+    if (idx >= 0 && t <= units[idx].end) return idx;
+    const next = idx + 1;
+    if (next < units.length && units[next].start - t <= leadSec) return next;
+    return -1;
+  }
+
+  function round2(n) {
+    return Math.round(n * 100) / 100;
+  }
+
+  function computeEffectiveRate(opts) {
+    const maxRate = opts.maxRate != null ? opts.maxRate : C.MAX_RATE;
+    const minRate = opts.minRate != null ? opts.minRate : C.MIN_RATE;
+    const baseRate = Number(opts.baseRate) || 1;
+    const playbackRate = Math.max(0.25, Number(opts.playbackRate) || 1);
+    const base = U.clamp ? U.clamp(baseRate * playbackRate, minRate, maxRate)
+      : Math.max(minRate, Math.min(maxRate, baseRate * playbackRate));
+    const translation = String(opts.translation || '');
+    const mediaSlot = Math.max(0.3, Number(opts.slotDurationSec) || 1);
+    const wallSlot = mediaSlot / playbackRate;
+    const estAtBase = U.estimateTtsDurationSec(translation, base);
+    if (estAtBase <= wallSlot) return round2(base);
+    const needed = base * (estAtBase / wallSlot);
+    const capped = Math.max(base, Math.min(maxRate, needed));
+    return round2(capped);
+  }
+
+  class DubScheduler {
+    constructor(options) {
+      const opts = options || {};
+      this.opts = {
+        baseRate: opts.baseRate != null ? opts.baseRate : 1,
+        maxRate: opts.maxRate != null ? opts.maxRate : C.MAX_RATE,
+        minRate: opts.minRate != null ? opts.minRate : C.MIN_RATE,
+        resyncLagSec: opts.resyncLagSec != null ? opts.resyncLagSec : C.RESYNC_LAG_SEC,
+        lateStartMaxSec: opts.lateStartMaxSec != null ? opts.lateStartMaxSec : C.LATE_START_MAX_SEC,
+        speakLeadSec: opts.speakLeadSec != null ? opts.speakLeadSec : C.SPEAK_LEAD_SEC,
+        prefetchAhead: opts.prefetchAhead != null ? opts.prefetchAhead : C.PREFETCH_AHEAD
+      };
+      const cb = opts.callbacks || {};
+      this.callbacks = {
+        onSpeak: cb.onSpeak || function () {},
+        onStop: cb.onStop || function () {},
+        onPause: cb.onPause || function () {},
+        onResume: cb.onResume || function () {},
+        onTranslateNeeded: cb.onTranslateNeeded || function () {},
+        onPrefetch: cb.onPrefetch || function () {}
+      };
+      this.units = [];
+      this.mode = C.MODE ? C.MODE.CAPTIONS : 'captions';
+      this.active = false;
+      this.paused = false;
+      this.adActive = false;
+      this.manualOriginal = false;
+      this.playbackRate = 1;
+      this.baseRate = this.opts.baseRate;
+      this.videoTime = 0;
+      this.speaking = false;
+      this.speakingIndex = -1;
+      this.speakingRate = 1;
+      this.ttsPaused = false;
+      this.pausedForAd = false;
+      this.lastFinishedIndex = -1;
+      this.cancelledUtterances = 0;
+    }
+
+    loadUnits(units) {
+      this._cancel('load-units');
+      this.units = (units || []).map(function (u, i) {
+        return {
+          index: i,
+          start: Number(u.start) || 0,
+          end: Math.max((Number(u.start) || 0) + 0.2, Number(u.end) || 0),
+          text: String(u.text || ''),
+          translation: u.translation || '',
+          status: u.status || (u.translation ? 'ready' : 'new'),
+          source: u.source || null
+        };
+      });
+      this.lastFinishedIndex = -1;
+      this.speakingIndex = -1;
+      this.speaking = false;
+      this.ttsPaused = false;
+      this.pausedForAd = false;
+      if (this.active) this.tick();
+    }
+
+    appendUnits(units) {
+      const added = [];
+      const baseIndex = this.units.length;
+      const list = units || [];
+      for (let i = 0; i < list.length; i++) {
+        const u = list[i];
+        const start = Number(u.start) || 0;
+        const unit = {
+          index: baseIndex + i,
+          start: start,
+          end: Math.max(start + 0.2, Number(u.end) || start + 1),
+          text: String(u.text || ''),
+          translation: u.translation || '',
+          status: u.status || (u.translation ? 'ready' : 'new'),
+          source: u.source || null
+        };
+        this.units.push(unit);
+        added.push(unit);
+      }
+      if (this.active) this.tick();
+      return added;
+    }
+
+    setMode(mode) {
+      this.mode = mode;
+    }
+
+    setActive(active) {
+      const next = !!active;
+      if (next === this.active) return;
+      this.active = next;
+      if (!next) {
+        this._cancel('deactivate');
+      } else {
+        this.lastFinishedIndex = -1;
+        this.ttsPaused = false;
+        this.pausedForAd = false;
+        this.tick();
+      }
+    }
+
+    setBaseRate(rate) {
+      const v = Number(rate);
+      if (Number.isFinite(v)) this.baseRate = Math.max(this.opts.minRate, Math.min(this.opts.maxRate, v));
+    }
+
+    setPlaybackRate(rate) {
+      const v = Number(rate);
+      if (Number.isFinite(v) && v > 0) this.playbackRate = v;
+    }
+
+    setTime(t, options) {
+      if (Number.isFinite(Number(t))) this.videoTime = Number(t);
+      if (options && options.seeked) this.seeked(this.videoTime);
+      else this.tick();
+    }
+
+    seeked(t) {
+      if (Number.isFinite(Number(t))) this.videoTime = Number(t);
+      this._cancel('seek');
+      this.lastFinishedIndex = -1;
+      if (!this._isSuspended()) this.tick();
+    }
+
+    setPaused(paused) {
+      const next = !!paused;
+      if (next === this.paused) return;
+      this.paused = next;
+      if (next) {
+        if (this.speaking && !this.ttsPaused) {
+          this.ttsPaused = true;
+          this.callbacks.onPause();
+        }
+      } else {
+        if (this.speaking && this.ttsPaused && !this.adActive) {
+          this.ttsPaused = false;
+          this.pausedForAd = false;
+          this.callbacks.onResume();
+        } else if (!this.speaking && !this.adActive && !this.manualOriginal) {
+          this.tick();
+        }
+      }
+    }
+
+    setAdActive(ad) {
+      const next = !!ad;
+      if (next === this.adActive) return;
+      this.adActive = next;
+      if (next) {
+        if (this.speaking && !this.ttsPaused) {
+          this.ttsPaused = true;
+          this.pausedForAd = true;
+          this.callbacks.onPause();
+        } else if (this.speaking) {
+          this.pausedForAd = true;
+        }
+      } else {
+        if (this.speaking && this.ttsPaused && this.pausedForAd && !this.paused) {
+          this.ttsPaused = false;
+          this.pausedForAd = false;
+          this.callbacks.onResume();
+        } else {
+          this.pausedForAd = false;
+          if (!this._isSuspended()) this.tick();
+        }
+      }
+    }
+
+    setManualOriginal(original) {
+      const next = !!original;
+      if (next === this.manualOriginal) return;
+      this.manualOriginal = next;
+      if (next) {
+        this._cancel('manual-original');
+      } else {
+        this.lastFinishedIndex = -1;
+        this.ttsPaused = false;
+        this.pausedForAd = false;
+        if (!this._isSuspended()) this.tick();
+      }
+    }
+
+    markUnit(index, status, translation) {
+      const u = this.units[index];
+      if (!u) return;
+      if (status) u.status = status;
+      if (typeof translation === 'string') u.translation = translation;
+      if (this.active) this.tick();
+    }
+
+    ttsEnded(index, ok) {
+      if (!this.speaking || index !== this.speakingIndex) return;
+      this.speaking = false;
+      this.speakingIndex = -1;
+      this.ttsPaused = false;
+      this.pausedForAd = false;
+      if (ok !== false) this.lastFinishedIndex = index;
+      if (!this._isSuspended()) this.tick();
+    }
+
+    _cancel(reason) {
+      const had = this.speaking || this.ttsPaused;
+      this.speaking = false;
+      this.speakingIndex = -1;
+      this.ttsPaused = false;
+      this.pausedForAd = false;
+      if (had) {
+        this.cancelledUtterances += 1;
+        this.callbacks.onStop(reason || 'cancel');
+      }
+    }
+
+    _isSuspended() {
+      return !this.active || this.paused || this.adActive || this.manualOriginal || !this.units.length;
+    }
+
+    _emitPrefetch(t) {
+      if (!this.units.length) return;
+      let startIdx = lastStartLE(this.units, t);
+      if (startIdx < 0) startIdx = 0;
+      else if (t > this.units[startIdx].end) startIdx = startIdx + 1;
+      const list = [];
+      const end = Math.min(this.units.length, startIdx + this.opts.prefetchAhead);
+      for (let i = startIdx; i < end; i++) {
+        const u = this.units[i];
+        if (u.status === 'new') {
+          u.status = 'queued';
+          list.push(u);
+        }
+      }
+      if (list.length) this.callbacks.onPrefetch(list);
+    }
+
+    _pickUnit(t) {
+      const idx = lastStartLE(this.units, t);
+      if (idx >= 0 && t <= this.units[idx].end) return idx;
+      const next = idx + 1;
+      if (next < this.units.length && this.units[next].start - t <= this.opts.speakLeadSec) return next;
+      return -1;
+    }
+
+    tick() {
+      if (!this.active || this.paused || this.adActive || this.manualOriginal) return;
+      if (!this.units.length) return;
+      const t = this.videoTime;
+      this._emitPrefetch(t);
+
+      if (this.speaking) {
+        const cur = this.units[this.speakingIndex];
+        if (!cur) { this._cancel('missing-unit'); }
+        else {
+          const curIdx = findUnitIndexAtTime(this.units, t);
+          if (curIdx !== -1 && curIdx > this.speakingIndex) {
+            // Next sentence already started while previous still reading -> drop stale sentence.
+            this._cancel('drop-stale');
+          } else if (t > cur.end + this.opts.resyncLagSec) {
+            this._cancel('resync-lag');
+          } else {
+            return;
+          }
+        }
+      }
+
+      const pick = this._pickUnit(t);
+      if (pick < 0) return;
+      const unit = this.units[pick];
+      if (!unit) return;
+      if (unit.index === this.lastFinishedIndex) return;
+      if (unit.status === 'failed') return;
+      if (unit.status === 'new') {
+        unit.status = 'queued';
+        this.callbacks.onTranslateNeeded(unit);
+        return;
+      }
+      if (unit.status === 'queued' || unit.status === 'translating') {
+        this.callbacks.onTranslateNeeded(unit);
+        return;
+      }
+      if (unit.status !== 'ready' || !unit.translation) return;
+
+      const late = t - unit.start;
+      if (late > this.opts.lateStartMaxSec) {
+        // Too late to start without exceeding the lag budget: skip to avoid accumulating delay.
+        this.lastFinishedIndex = unit.index;
+        return;
+      }
+
+      const rate = computeEffectiveRate({
+        baseRate: this.baseRate,
+        playbackRate: this.playbackRate,
+        translation: unit.translation,
+        slotDurationSec: Math.max(0.3, unit.end - unit.start),
+        maxRate: this.opts.maxRate,
+        minRate: this.opts.minRate
+      });
+      this.speaking = true;
+      this.speakingIndex = unit.index;
+      this.speakingRate = rate;
+      this.ttsPaused = false;
+      this.pausedForAd = false;
+      this.callbacks.onSpeak(unit, rate);
+    }
+  }
+
+  const api = {
+    DubScheduler: DubScheduler,
+    findUnitIndexAtTime: findUnitIndexAtTime,
+    findPickIndex: findPickIndex,
+    computeEffectiveRate: computeEffectiveRate
+  };
+
+  root.YTZH = Object.assign(root.YTZH || {}, api);
+  if (typeof module === 'object' && module.exports) module.exports = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);

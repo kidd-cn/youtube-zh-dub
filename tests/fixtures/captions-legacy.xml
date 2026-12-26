@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<transcript>
+  <text start="0.12" dur="1.9">Hello everyone, welcome to the channel.</text>
+  <text start="2.1" dur="1.8">Today we&#39;re going to talk about neural networks &amp;amp; how they learn.</text>
+  <text start="4.3" dur="2.1">It&amp;#39;s really simpler than it looks.</text>
+  <text start="7.0" dur="1.2">[Music]</text>
+  <text start="8.6" dur="2.0">Let&#39;s start with a single neuron.</text>
+  <text start="10.8" dur="2.4">A neuron takes inputs, adds them up,</text>
+  <text start="13.4" dur="2.2">and then applies a nonlinear function.</text>
+</transcript>

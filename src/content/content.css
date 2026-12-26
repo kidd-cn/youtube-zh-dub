@@ -1,0 +1,124 @@
+/* Control-bar button injected into YouTube's player controls.
+ * Kept compact so it fits between existing ytp-button controls and does not alter page layout. */
+.ytzh-control-button {
+  position: relative;
+  width: 36px;
+  height: 100%;
+  min-height: 28px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: top;
+  opacity: 0.72;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.ytzh-control-button:hover {
+  opacity: 1;
+}
+
+.ytzh-control-button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -3px;
+  border-radius: 4px;
+}
+
+.ytzh-control-button .ytzh-ic,
+.ytzh-control-button .ytzh-spinner {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+/* Idle: gray */
+.ytzh-control-button.ytzh-idle {
+  color: #a8a8a8;
+  opacity: 0.85;
+}
+
+.ytzh-control-button.ytzh-idle .ytzh-ic-idle {
+  display: inline-flex;
+  width: 21px;
+  height: 21px;
+  border: 1.5px solid currentColor;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.ytzh-control-button.ytzh-idle:hover {
+  color: #fff;
+  opacity: 1;
+}
+
+/* Loading: spinner */
+.ytzh-control-button.ytzh-loading {
+  color: #ffd54a;
+  opacity: 1;
+}
+
+.ytzh-control-button.ytzh-loading .ytzh-spinner {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffd54a;
+  border-radius: 50%;
+  animation: ytzh-spin 0.85s linear infinite;
+}
+
+@keyframes ytzh-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Active: bright */
+.ytzh-control-button.ytzh-active {
+  color: #fff;
+  opacity: 1;
+}
+
+.ytzh-control-button.ytzh-active .ytzh-ic-active {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #e53935;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  box-shadow: 0 0 0 2px rgba(229, 57, 53, 0.35), 0 0 10px rgba(229, 57, 53, 0.55);
+  animation: ytzh-breathe 2.2s ease-in-out infinite;
+}
+
+@keyframes ytzh-breathe {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(229, 57, 53, 0.35), 0 0 8px rgba(229, 57, 53, 0.45); }
+  50% { box-shadow: 0 0 0 3px rgba(229, 57, 53, 0.5), 0 0 14px rgba(229, 57, 53, 0.75); }
+}
+
+/* Error: exclamation mark */
+.ytzh-control-button.ytzh-error {
+  color: #ffd54a;
+  opacity: 1;
+}
+
+.ytzh-control-button.ytzh-error .ytzh-ic-error {
+  display: inline-flex;
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  background: #d32f2f;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 21px;
+}

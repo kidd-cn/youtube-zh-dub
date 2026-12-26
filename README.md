@@ -1,0 +1,137 @@
+# YouTube 中文配音（英 → 中）· M1
+
+一个 Manifest V3 Chrome 扩展：在桌面 Chrome 打开 `youtube.com/watch` 的英文视频时，用中文语音实时替换原声。个人自用、BYOK（自带智谱 GLM API Key）、纯前端、无后端、无账号、无埋点。
+
+- 需求文档：[docs/PRD.md](docs/PRD.md)
+- 技术验证记录：[docs/TECH-NOTES.md](docs/TECH-NOTES.md)
+
+## 功能（M1）
+
+- **字幕主路径**：通过 YouTube IOS InnerTube `player` 接口获取元数据与字幕轨道，优先英文人工字幕，其次英文自动字幕；支持旧版 XML、srv3、JSON3 解析；无英文字幕时按设置走 ASR 备用或提示“该视频不支持”。
+- **整句翻译与口播**：把相邻字幕合并为完整句子/语义单元并保留时间戳；以视频标题 + 简介前约 600 字为上下文，调用智谱 `glm-4.7-flash`（关闭 thinking）翻译为口语化中文。
+- **同步排播**：整句朗读；语速自适应且最高约 1.3x；句子过时或滞后超过约 2.5s 时丢弃并重同步；播放器暂停/继续、拖动、倍速、切回原声、广告、连播切换均联动。
+- **TTS**：M1 使用浏览器内置 `speechSynthesis` 在 offscreen document 中播放，按中文音色与基础语速设置；`TTSProvider` 抽象已预留 M2 Edge TTS 扩展点。
+- **ASR 备用**：无英文字幕且设置开启时，`tabCapture` 捕获标签页音频，16kHz/16-bit WAV 按“最短 3s、最长 10s、≥600ms 静音切段”分段，送智谱 `glm-asr-2512`（`/audio/transcriptions`）识别，再走同一翻译/TTS/排播链路。
+- **控制栏按钮**：注入 YouTube 播放器控制栏，4 种状态（灰 = 未开启、转圈 = 准备中、亮 = 播放中、感叹号 = 出错），点击在“中文配音 ↔ 原声”间切换。
+- **Popup**：当前模式/状态、当前朗读的中文句子与英文原文、错误记录、总开关、切原声开关、API Key、音色、基础语速、ASR 备用开关（默认开）、清空翻译缓存、ASR 授权入口。
+- **偏好与缓存**：首次手动开启后记住偏好，后续英文视频自动开启；非英文视频不自动开启并提示“非英文视频”；手动切回原声保持原声（sticky）；翻译结果按视频 ID 缓存在本机 IndexedDB，可在 popup 清空。
+- **隐私**：API Key 只保存在 `chrome.storage.local`，只发送到 `open.bigmodel.cn`；无后端、无统计、无遥测。
+
+## 环境要求
+
+- macOS 桌面版 Chrome 最新稳定版（`minimum_chrome_version: 116`；开发验证环境为 macOS 27.0.1 + Chrome 158.0.8127.38）。
+- Node.js 18+（仅用于运行单元测试/验证脚本；扩展本身**没有构建步骤、没有 npm 依赖**）。
+
+## 安装 / 加载扩展（无需构建）
+
+1. 打开 Chrome：`chrome://extensions/`
+2. 右上角开启“开发者模式”。
+3. 点击“加载已解压的扩展程序”，选择本仓库根目录（包含 `manifest.json` 的目录）。
+4. 打开或刷新 `https://www.youtube.com/watch?v=...` 视频页（安装前已打开的页面需要刷新以注入 content script）。
+5. 点击浏览器工具栏的扩展图标打开 popup，在“GLM API Key”填入自己的智谱开放平台 Key 并点“保存”。
+
+> 仓库中不包含任何真实 API Key；测试只使用 `test-key-not-real` 等占位值。
+
+## 使用说明
+
+- **开启中文配音**：点击播放器控制栏的“译”按钮，或在 popup 打开“中文配音总开关”。首次手动开启后会记住偏好；之后打开英文视频会自动开启。
+- **切回原声**：再次点击控制栏按钮，或在 popup 打开“切回原声”。手动切回后保持原声，直到再次点回中文配音。
+- **字幕模式**：按钮转圈表示正在抓取字幕后首句翻译/合成；第一句开始播放后按钮变亮。popup 显示“字幕 · 人工 / 字幕 · 自动”、当前中文句子及英文原文。
+- **ASR 备用**：无英文字幕时自动尝试捕获标签页音频。由于 Chrome `activeTab` 限制，自动捕获可能被拒绝；此时控制栏感叹号、popup 出现“启用 ASR 备用”按钮。点击扩展图标打开 popup 后点该按钮即可授权（每次需要授权的页面按提示操作）。
+- **设置**：popup 中可设置中文音色（列出系统可用中文语音）、基础语速（0.5x–1.3x）、ASR 备用开关、清空翻译缓存。
+- **非英文视频**：控制栏按钮提示“非英文视频”，不自动开启；若强行点击按钮开启，则按无英文字幕处理（走 ASR 或提示不支持）。
+- **不支持的页面**：仅 `youtube.com/watch` / `www.youtube.com/watch` 普通点播视频；直播、Shorts、嵌入式播放器、YouTube Music 不在 M1 范围。
+
+## 目录结构
+
+```
+manifest.json                     MV3 清单（permissions: storage, tabCapture, offscreen, activeTab）
+docs/PRD.md                       产品需求（已冻结）
+docs/TECH-NOTES.md                PRD 第 11 节技术验证记录与方案决策
+src/shared/constants.js           常量、默认设置、消息类型、状态与模型/接口
+src/shared/util.js                纯工具：实体解码、清洗译文、时长估算、错误/哈希等
+src/shared/settings.js            chrome.storage.local 设置读写与变更监听
+src/shared/captions.js            字幕 XML/srv3/JSON3 解析、清洗、整句合并、语言/轨道选择
+src/shared/scheduler.js           确定性排播器（语速自适应、丢句、重同步、暂停/拖动/广告/手动原声）
+src/shared/api.js                 智谱翻译/ASR 客户端、提示词、重试（2 次）、错误分类
+src/shared/asr.js                 PCM16 WAV 编码与 VAD 分段（3s/10s/600ms）
+src/shared/tts.js                 TTSProvider 抽象 + BrowserSpeechTTS
+src/background/service-worker.js  翻译/ASR 请求、IndexedDB 缓存、offscreen 生命周期、消息路由、ASR 队列
+src/offscreen/offscreen.{html,js} speechSynthesis 播放 + tabCapture 音频采集/分段
+src/content/content.{js,css}      页面主流程、控制栏按钮、播放器联动、翻译队列、状态广播
+src/popup/popup.{html,css,js}     扩展 popup UI
+scripts/verify-youtube-captions.js 真实 YouTube 字幕抓取验证脚本
+scripts/verify-chrome-tts.js      Chrome speechSynthesis 无头探测脚本
+tests/*.test.js                   Node 内置 test runner 单元测试（64 个用例）
+tests/fixtures/                   字幕与翻译响应 fixture
+```
+
+### 关键数据流
+
+1. **字幕模式**：content script 调 IOS InnerTube 获取标题/简介/字幕轨道 → 选择英文人工优先、其次自动 → 拉取字幕（默认 XML，失败回退 `fmt=json3`）→ 解析并合并为整句单元 → 排播器驱动，当前句与预取窗口经 service worker 翻译（IndexedDB 缓存 + 重试 2 次）→ content 通过 service worker 把 TTS 请求发给 offscreen `speechSynthesis` → 播放事件回传 content → 更新状态/静音原视频/按钮。
+2. **ASR 备用**：content 请求 service worker 启动捕获 → `chrome.tabCapture.getMediaStreamId`（需要 activeTab 手势时由 popup 获取并转发 `streamId`）→ offscreen `getUserMedia` 捕获标签页音频 → AudioContext + ScriptProcessor 重采样/分段 WAV → service worker 顺序调用 `/audio/transcriptions` → 识别文本回传 content → 追加排播单元 → 走同一翻译/TTS 链路。
+3. **原声静音与恢复**：字幕模式在首句 TTS `start` 后静音 `<video>`，暂停/出错/手动切原声/广告/关闭时恢复原声；ASR 模式保持 `<video>` 未静音以便捕获，由 tabCapture 接管标签页音频输出。
+
+## 测试与验证
+
+```bash
+# 1) 单元测试（64 个用例：字幕解析/合并、翻译 API 与重试、ASR WAV/分段、TTS、排播、30 分钟长跑、20 次暂停/拖动/切原声循环、设置）
+npm test
+
+# 2) 真实网络验证：IOS InnerTube 元数据 + 英文人工/自动字幕 XML/JSON3 可抓取（5 个样本视频）
+npm run verify:captions
+# 或指定单个视频：
+node scripts/verify-youtube-captions.js aircAruvnKk
+
+# 3) 本机 Chrome speechSynthesis 探测（中文音色列表、pause/resume/cancel 状态；需要本机安装 Chrome）
+npm run verify:tts
+# 可选：CHROME_PATH="/path/to/Chrome" node scripts/verify-chrome-tts.js
+```
+
+`npm test` 仅覆盖纯逻辑与模拟时钟，**不能**替代真实 YouTube + 真实 GLM Key + 真实扬声器/标签页捕获的手动端到端验收。当前仓库环境没有可用的智谱 API Key，也没有真实音频输出设备，因此真实翻译/ASR 计费调用、真实出声与 `onend` 时长、tabCapture 音频路由需要在桌面 Chrome 中按下面清单手动确认。
+
+## 手动端到端验收清单（对应 PRD §9）
+
+准备：加载扩展，popup 填入有效 GLM Key 并保存；使用 macOS 桌面 Chrome 打开 YouTube 英文视频（建议 `aircAruvnKk`，有英文人工+自动字幕）；DevTools Network 观察请求只到 `www.youtube.com` 与 `open.bigmodel.cn`。
+
+1. **首句速度（§9.1）**：清空缓存后点击控制栏按钮开始，记录到第一句中文出声时间，应 ≤ 2 秒。观察按钮“转圈 → 亮”，popup 出现当前中文句子。
+2. **同步与滞后（§9.2）**：连续播放 2–3 分钟，对照 popup 中英文当前句与画面内容；中文应对应当前句子，滞后 ≤ 2 秒且不随时间累积。倍速 1.25x/1.5x、2x 时语速跟随且不超过约 1.3x；拖到新位置会立即停止旧句并从新位置所在句重排。
+3. **翻译抽检（§9.3）**：随机抽 20 句，检查无重大语义错误、口语自然、无明显书面腔；人名/品牌保留或通行译名；年份/数字按中文口语读法；无括号/markdown 等不可朗读符号。
+4. **30 分钟连续播放（§9.4）**：找 30 分钟以上英文视频连续播放，确认不崩溃、不累积卡顿、内存无异常增长。自动化已有 30 分钟模拟时钟测试通过，但真实播放需手测。
+5. **20 次暂停/拖动/切原声（§9.5）**：重复 20 次组合操作（暂停/继续、拖动进度条、按钮或 popup 切原声再切回中文），确认：暂停时朗读暂停、继续时从当前句继续；拖动立即停止旧句并重排；切原声立即停止中文并恢复 YouTube 原声；手动切原声后不会自动切回；再点回中文从当前位置继续。自动化已有 20 轮状态循环测试通过，真实播放器需手测。
+6. **边界行为**：
+   - 广告：播放广告时自动暂停中文并临时恢复原声；广告结束自动继续中文并重新静音原声。
+   - 连播 / 播放列表：切换视频后自动重置，旧视频朗读停止，按偏好自动开启新视频；旧视频缓存不串用。
+   - 后台标签页：切到其他标签页后视频与中文语音继续播放。
+   - 非英文视频（如 `9bZkp7q19f0`）：不自动开启，控制栏按钮提示“非英文视频”；强行开启时按无字幕处理（ASR 或“该视频不支持”）。
+   - 无英文字幕视频 + ASR 开：自动尝试捕获；若控制栏感叹号且 popup 出现“启用 ASR 备用”，点击扩展图标后点该按钮授权，观察分段识别、翻译、中文朗读。
+   - 无英文字幕视频 + ASR 关：控制栏感叹号，popup 提示“该视频不支持”。
+7. **错误与降级（§8）**：
+   - Key 未填或 401：控制栏感叹号，popup 提示填写/检查 Key；填入有效 Key 保存后应能继续。
+   - 网络失败/限流：自动重试 2 次后跳过该句并写入 popup 错误记录，不中断整条播放。
+   - TTS 失败：不静默卡住，界面提示，可点击“切回原声”或控制栏按钮回到原声。
+   - 字幕抓取失败：按无字幕处理，走 ASR 备用或提示不支持。
+   - popup“清空缓存”：清空后缓存计数归零；重新播放会重新请求翻译。
+8. **费用（§9.6）**：纯字幕模式只调用 `glm-4.7-flash`（免费），费用 0 元；ASR 备用按智谱控制台实际用量核对（PRD 估计约 ≤ 0.3 元/20 分钟视频，1 块钱约可覆盖 66 分钟视频），连续送 ASR 会按分段产生调用费用。
+9. **环境（§9.7）**：记录 macOS 版本与 Chrome 稳定版版本；确认控制栏按钮、popup、背景标签、真实有声输出正常。
+
+## 已知限制与风险
+
+- **真实 GLM 调用未在开发环境跑通**：仓库环境没有可用 API Key，翻译/ASR 的真实网络链路与计费调用需要 owner 手动验收；单元测试用 mock fetch 验证请求格式、鉴权、重试与解析。
+- **真实有声 TTS 需手测**：无头 Chrome 能验证音色列表、`speechSynthesis` 可用性及 pause/resume/cancel 状态，但没有真实音频输出，`onend` 时长、真实音质与后台标签页持续播放需在桌面 Chrome 确认。部分 Chrome 长句偶发卡顿，offscreen 已加启动/朗读超时看门狗，失败会提示并回退原声。
+- **YouTube 接口依赖**：字幕抓取依赖 IOS InnerTube 客户端（`clientVersion 20.03.2`）与 `timedtext` 返回格式；若 YouTube 变更，可能需要更新 `src/content/content.js` 的 `fetchVideoData()` / 解析逻辑。
+- **ASR 延迟**：备用模式按 3–10 秒分段 + ASR 往返 + 翻译，天然有数秒滞后，不满足字幕模式 ≤2s 指标；PRD 将其定义为备用路径。ASR 结果按到达时的视频“当前时间”重新锚定，过旧分块排队满时丢弃旧块以保证新鲜。
+- **tabCapture 手势限制**：Chrome 要求扩展被用户调用（点击工具栏图标获得 activeTab）才能获取标签页音频流；自动尝试失败后需按 popup 提示点击“启用 ASR 备用”。这是 Chrome 平台限制。tabCapture 捕获时标签页音频会路由给扩展（不直接外放），实现保持视频未静音以采集音频、TTS 放在 offscreen 以避免回环；真实 Chrome 下是否泄露原声/是否回环需手动确认。
+- **非英文判定启发式**：有字幕轨道时以“无任何 `en*` 轨道”判定非英文；完全没有字幕轨道时只能按标题/简介是否 CJK 占优给出 `non-en`/`unknown`，英文无字幕视频会走 ASR 备用，而某些无字幕非英文视频可能被当作 `unknown` 自动尝试 ASR。
+- **单标签页假设**：offscreen 同时只维护一个活动 TTS/捕获状态，适合个人单视频使用；多标签页同时开启中文配音可能相互竞争。
+- **M1 范围**：仅支持普通 `youtube.com/watch` 视频；不支持直播、Shorts、嵌入式播放器、YouTube Music；不叠加中文字幕（仅 popup 显示当前句）；缓存只保存翻译文本，不缓存 TTS 音频；M2 Edge TTS 音色尚未实现。
+- **安装后已打开页面**：需要刷新 YouTube 页面以注入 content script；popup 在旧页面无响应时会提示刷新。
+- **后台标签页定时器**：Chrome 会降低后台页定时器频率；播放器 `timeupdate` 与 offscreen 承载 TTS 的设计用于保持继续播放，但后台长播的精确同步仍需手动验证。
+
+## 隐私与数据流边界
+
+- API Key 仅通过 popup 保存在 `chrome.storage.local`；不写入页面 DOM，不发送到除 `https://open.bigmodel.cn` 之外的任何服务器。
+- 发送到智谱的内容仅为翻译所需的英文字幕整句 + 视频标题/简介节选，或 ASR 分段的 WAV 音频。
+- 字幕元数据/字幕请求只发往 `youtube.com`；无后端代理、无分析/埋点、无账号同步。
+- 翻译缓存保存在扩展自身 IndexedDB（`ytzh-cache` / `translations`），按视频 ID 隔离，可在 popup 一键清空。
+- `.gitignore` 已忽略常见依赖/环境文件；仓库不含真实 Key。

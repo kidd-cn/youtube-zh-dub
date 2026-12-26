@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YouTube 中文配音</title>
+  <link rel="stylesheet" href="./popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">中</div>
+        <div>
+          <h1>YouTube 中文配音</h1>
+          <p class="subtitle">英文语音 → 中文口播 · 本机 BYOK</p>
+        </div>
+      </div>
+      <span class="badge" id="privacy-badge" title="仅保存在本机，无后端、无埋点">本地直连</span>
+    </header>
+
+    <section class="card" id="video-card">
+      <div class="card-head">
+        <span class="status-dot" id="status-dot"></span>
+        <span class="status-label" id="status-label">未检测到视频</span>
+        <span class="mode-pill" id="mode-pill" hidden></span>
+      </div>
+      <div class="video-title" id="video-title">请打开 youtube.com 普通视频页</div>
+      <div class="message" id="message" hidden></div>
+
+      <div class="sentence-box" id="sentence-box" hidden>
+        <div class="sentence-label">当前朗读的中文句子</div>
+        <div class="sentence-zh" id="current-sentence">—</div>
+        <div class="sentence-en" id="current-original"></div>
+      </div>
+
+      <div class="asr-grant" id="asr-grant" hidden>
+        <div class="asr-grant-text">Chrome 需要用扩展图标点击授权一次，才能捕获标签页音频做 ASR 备用。</div>
+        <button type="button" class="btn btn-primary btn-block" id="btn-asr-grant">启用 ASR 备用</button>
+      </div>
+
+      <div class="card-actions" id="card-actions" hidden>
+        <button type="button" class="btn btn-ghost" id="btn-retry">重试当前视频</button>
+      </div>
+    </section>
+
+    <section class="card controls">
+      <div class="control-row">
+        <div class="control-text">
+          <div class="control-title">中文配音总开关</div>
+          <div class="control-hint">首次手动开启后会记住偏好，后续英文视频自动开启</div>
+        </div>
+        <label class="switch" title="中文配音总开关">
+          <input type="checkbox" id="toggle-total">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="divider"></div>
+      <div class="control-row">
+        <div class="control-text">
+          <div class="control-title">切回原声</div>
+          <div class="control-hint">手动切回后保持原声，直到你再次点回中文配音</div>
+        </div>
+        <label class="switch" title="切回原声">
+          <input type="checkbox" id="toggle-original">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-title">设置</div>
+
+      <div class="field">
+        <label class="field-label" for="input-apikey">GLM API Key</label>
+        <div class="key-row">
+          <input type="password" id="input-apikey" class="input" placeholder="粘贴智谱开放平台 API Key" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn btn-primary btn-small" id="btn-save-key">保存</button>
+        </div>
+        <div class="field-hint">仅保存在本机 <code>chrome.storage.local</code>，只发送至 <code>open.bigmodel.cn</code>。首次使用需填写自己的 Key。</div>
+        <div class="save-note" id="key-note" hidden></div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="select-voice">中文音色（浏览器语音）</label>
+        <select id="select-voice" class="input select">
+          <option value="">自动选择（推荐中文普通话）</option>
+        </select>
+        <div class="field-hint" id="voice-hint">M1 使用 Chrome / macOS 内置中文语音；M2 将增加 Edge TTS 自然音色。</div>
+      </div>
+
+      <div class="field">
+        <div class="field-label-row">
+          <label class="field-label" for="range-rate">基础语速</label>
+          <span class="rate-value" id="rate-value">1.00x</span>
+        </div>
+        <input type="range" id="range-rate" class="range" min="0.5" max="1.3" step="0.05" value="1">
+        <div class="field-hint">译文过长时会自动加速追赶，最高 1.3x；跟不上会丢弃过时句子并重同步。</div>
+      </div>
+
+      <div class="field">
+        <div class="control-row compact">
+          <div class="control-text">
+            <div class="control-title">ASR 备用（默认开启）</div>
+            <div class="control-hint">无英文字幕时捕获标签页音频，用 GLM-ASR-2512 分段识别（按量计费，约 ≤0.3 元/20 分钟）</div>
+          </div>
+          <label class="switch" title="ASR 备用">
+            <input type="checkbox" id="toggle-asr" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="field cache-field">
+        <div class="cache-row">
+          <div>
+            <div class="field-label">翻译缓存</div>
+            <div class="field-hint" id="cache-note">本地 IndexedDB（按视频 ID 缓存译文）</div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-clear-cache">清空缓存</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card errors-card">
+      <div class="section-title-row">
+        <div class="section-title">错误记录</div>
+        <span class="errors-count" id="errors-count">0</span>
+      </div>
+      <div class="errors-list" id="errors-list">
+        <div class="empty">暂无错误</div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>API Key 仅存本机 · 无账号 · 无后端 · 无埋点</span>
+      <span>v0.1.0 M1</span>
+    </footer>
+  </div>
+
+  <script src="../shared/constants.js"></script>
+  <script src="../shared/util.js"></script>
+  <script src="../shared/settings.js"></script>
+  <script src="./popup.js"></script>
+</body>
+</html>

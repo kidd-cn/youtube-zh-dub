@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "YouTube 中文配音（英→中）",
+  "short_name": "YT 中文配音",
+  "version": "0.1.0",
+  "description": "在 YouTube 观看英文视频时，用中文语音实时替换原声（BYOK 智谱 GLM，纯前端，无后端）。",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "storage",
+    "tabCapture",
+    "offscreen",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://youtube.com/*",
+    "https://open.bigmodel.cn/*"
+  ],
+  "background": {
+    "service_worker": "src/background/service-worker.js"
+  },
+  "action": {
+    "default_title": "YouTube 中文配音",
+    "default_popup": "src/popup/popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/watch*",
+        "https://youtube.com/watch*"
+      ],
+      "js": [
+        "src/shared/constants.js",
+        "src/shared/util.js",
+        "src/shared/settings.js",
+        "src/shared/captions.js",
+        "src/shared/scheduler.js",
+        "src/content/content.js"
+      ],
+      "css": [
+        "src/content/content.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

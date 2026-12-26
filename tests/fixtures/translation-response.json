@@ -1,0 +1,15 @@
+{
+  "id": "chatcmpl-test",
+  "model": "glm-4.7-flash",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "大家好，欢迎来到这个频道。"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": { "prompt_tokens": 120, "completion_tokens": 18, "total_tokens": 138 }
+}
