@@ -141,6 +141,7 @@ def test_tts_happy_path_returns_wav_and_forwards_fields():
 REJECT_CASES = [
     ("text 为空", {"text": ""}),
     ("text 超过 1000 字", {"text": "你" * 1001}),
+    ("language 超过 32 字", {"language": "中" * 33}),
     ("ref_text 为空", {"ref_text": ""}),
     ("ref_audio_b64 非法 base64", {"ref_audio_b64": "!!!这不是base64!!!"}),
     ("时长不足 3 秒", {"ref_audio_b64": b64_wav(1.0)}),

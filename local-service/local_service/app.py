@@ -20,6 +20,7 @@ MAX_REF_SEC = 15.0
 MAX_TEXT_CHARS = 1000
 MAX_REF_TEXT_CHARS = 500
 MAX_REF_B64_CHARS = 2_800_000
+MAX_LANGUAGE_CHARS = 32  # language 字段长度上限（审查补充约束）
 DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
 # /health 暴露的引擎标识
@@ -87,6 +88,8 @@ def create_app(engine) -> FastAPI:
         # 2) 字段长度
         if len(text) > MAX_TEXT_CHARS:
             return _reject(f"text 超过 {MAX_TEXT_CHARS} 字上限")
+        if len(language) > MAX_LANGUAGE_CHARS:
+            return _reject(f"language 超过 {MAX_LANGUAGE_CHARS} 字上限")
         if len(ref_text) > MAX_REF_TEXT_CHARS:
             return _reject(f"ref_text 超过 {MAX_REF_TEXT_CHARS} 字上限")
         if len(ref_audio_b64) > MAX_REF_B64_CHARS:
