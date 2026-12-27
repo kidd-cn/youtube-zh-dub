@@ -347,6 +347,53 @@ test('local provider voices are served from the static registry', async () => {
   assert.equal(result.voices[0].default, true);
 });
 
+// —— 本地语音克隆（local）合成、伸缩超时与降级语义 ——
+const LOCAL_SETTINGS = {
+  localEndpoint: 'http://127.0.0.1:8377',
+  localRefAudio: 'QUJD',
+  localRefText: '你好'
+};
+
+test('local synthesis posts text/language/ref fields to loopback /tts without Authorization, returns wav', async () => {
+  const wav = Buffer.from('RIFF-local-wav');
+  let request;
+  const fetchFn = async (url, init) => {
+    request = { url, init };
+    return blobResponse(new Blob([wav], { type: 'audio/wav' }));
+  };
+  const blob = await MT.synthesizeNaturalTts('local', LOCAL_SETTINGS, { text: '测', rate: 1.3 }, { fetchFn });
+  assert.equal(request.url, 'http://127.0.0.1:8377/tts');
+  assert.equal(request.init.method, 'POST');
+  assert.equal(request.init.headers.Authorization, undefined);
+  assert.equal(request.init.headers['Content-Type'], 'application/json');
+  assert.ok(request.init.signal);
+  const body = JSON.parse(request.init.body);
+  assert.deepEqual(Object.keys(body).sort(), ['language', 'ref_audio_b64', 'ref_text', 'text']);
+  assert.equal(body.text, '测');
+  assert.equal(body.language, 'zh');
+  assert.equal(body.ref_audio_b64, 'QUJD');
+  assert.equal(body.ref_text, '你好');
+  assert.equal('rate' in body, false); // 模型无语速参数，rate 不进 body
+  assert.equal(blob.type, 'audio/wav');
+  assert.equal(await bytesOfBlob(blob), 'RIFF-local-wav');
+});
+
+test('local synthesis maps HTTP errors to typed http error with 本地引擎 label', async () => {
+  const fetchFn = async () => jsonResponse({ detail: 'model not loaded' }, 500);
+  await assert.rejects(
+    () => MT.synthesizeNaturalTts('local', LOCAL_SETTINGS, { text: 'hi' }, { fetchFn }),
+    (err) => err.code === 'http' && /本地引擎/.test(err.message) && /500/.test(err.message) && /model not loaded/.test(err.message)
+  );
+});
+
+test('localSynthTimeoutMsFor scales with text length: 300ms/char + 1000, floored and capped', () => {
+  const opts = { msPerChar: 300, minMs: 3000, maxMs: 15000 };
+  assert.equal(MT.localSynthTimeoutMsFor('一二三四五六七', opts), 3100); // 7字 → 300*7+1000
+  assert.equal(MT.localSynthTimeoutMsFor('字'.repeat(40), opts), 13000); // 40字 → 13000
+  assert.equal(MT.localSynthTimeoutMsFor('字'.repeat(100), opts), 15000); // 100字 → 封顶 15000
+  assert.equal(MT.localSynthTimeoutMsFor('一', opts), 3000); // 1字 → 兜底 3000
+});
+
 class FakeBrowserTTS {
   constructor() {
     this.onEvent = () => {};
@@ -584,4 +631,122 @@ test('TTSManager manual browser selection bypasses network and uses speech fallb
   assert.equal(browser.calls[0].voiceName, '婷婷');
   assert.equal(manager.getState().preferred, 'browser');
   assert.equal(manager.getState().used, 'browser');
+});
+
+// —— 本地引擎降级语义：超时非粘性（逐句回退，下句重试），网络/HTTP 错误粘性 ——
+function makeLocalManager(fetchFn, extra) {
+  return makeManager(fetchFn, Object.assign({
+    settings: MT.normalizeTtsSettings(Object.assign({ ttsProvider: 'local' }, LOCAL_SETTINGS)),
+    // 伸缩超时对短句至少为 msPerChar*字数+1000；缩小 msPerChar 让看门狗在测试时间内触发。
+    localSynthMsPerChar: 1,
+    localSynthMinMs: 40,
+    // 故意放大云端默认超时，证明回退走的是 local 伸缩超时而非 firstAudioTimeoutMs。
+    firstAudioTimeoutMs: 60000
+  }, extra || {}));
+}
+
+test('TTSManager local timeout falls back per-sentence without sticky degradation', async () => {
+  let mode = 'hang'; // hang: 永不返回（慢 fetch 的极限），逼真触发 local 伸缩超时
+  let fetchCalls = 0;
+  const wav = new Blob([Buffer.from('RIFF-local')], { type: 'audio/wav' });
+  const { manager, browser } = makeLocalManager(async () => {
+    fetchCalls++;
+    if (mode === 'hang') return new Promise(() => {});
+    if (mode === 'reject-timeout') {
+      await sleep(20);
+      const err = new Error('本地引擎 请求超时');
+      err.code = 'timeout';
+      throw err;
+    }
+    await sleep(20);
+    return blobResponse(wav);
+  });
+  // s1：看门狗超时 → 该句回退 browser，但不置 degraded（非粘性）
+  manager.speak({ id: 's1', text: '短句', rate: 1, voiceName: '' });
+  await sleep(1200); // 伸缩超时 = max(40, 1*2+1000) = 1002ms
+  await flush();
+  assert.equal(fetchCalls, 1);
+  assert.equal(browser.calls.length, 1);
+  assert.equal(browser.calls[0].id, 's1');
+  assert.equal(browser.calls[0].text, '短句');
+  const state = manager.getState();
+  assert.equal(state.degraded, false);
+  assert.match(state.lastFallbackReason, /首音频超过/);
+
+  // s2：不粘性 → 再次尝试 local，这次成功
+  mode = 'ok';
+  manager.speak({ id: 's2', text: '第二句', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  await sleep(60);
+  await flush();
+  assert.equal(fetchCalls, 2);
+  assert.equal(browser.calls.length, 1); // 未再回退 browser
+  assert.equal(manager.getState().used, 'local');
+  assert.equal(manager.getState().degraded, false);
+
+  // s3：synth catch 中 err.code === 'timeout' 同样按超时类 → 非粘性回退
+  mode = 'reject-timeout';
+  manager.speak({ id: 's3', text: '第三句', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  await sleep(60);
+  await flush();
+  assert.equal(fetchCalls, 3);
+  assert.equal(browser.calls.length, 2);
+  assert.equal(browser.calls[1].id, 's3');
+  const state3 = manager.getState();
+  assert.equal(state3.degraded, false);
+  assert.match(state3.lastFallbackReason, /超时/);
+});
+
+test('TTSManager local network error degrades sticky and skips local on next sentence', async () => {
+  let fetchCalls = 0;
+  const { manager, browser } = makeLocalManager(async () => {
+    fetchCalls++;
+    throw new TypeError('Failed to fetch');
+  });
+  manager.speak({ id: 's1', text: '第一句', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(fetchCalls, 1);
+  assert.equal(browser.calls.length, 1);
+  assert.equal(browser.calls[0].id, 's1');
+  const state = manager.getState();
+  assert.equal(state.degraded, true);
+  assert.match(state.lastFallbackReason, /网络请求失败/);
+
+  // 粘性：下一句直接 browser，不再调 fetchFn
+  manager.speak({ id: 's3', text: '第三句', rate: 1, voiceName: '' });
+  await flush();
+  assert.equal(fetchCalls, 1);
+  assert.equal(browser.calls.length, 2);
+  assert.equal(browser.calls[1].id, 's3');
+  assert.equal(manager.getState().degraded, true);
+});
+
+test('TTSManager prefetch for local uses length-scaled timeout and never degrades', async () => {
+  let fetchCalls = 0;
+  const { manager } = makeLocalManager(async () => {
+    fetchCalls++;
+    await sleep(60);
+    return blobResponse(new Blob([Buffer.from('RIFF-prefetch')], { type: 'audio/wav' }));
+  }, {
+    // 若误用云端超时（25ms），60ms 的 fetch 会被误杀；伸缩超时 300*2+1000=1600ms 则放行。
+    localSynthMsPerChar: 300,
+    firstAudioTimeoutMs: 25
+  });
+  const blob = await manager.prefetch({ text: '短句', rate: 1 });
+  assert.ok(blob, 'prefetch should resolve with audio under the scaled timeout');
+  assert.equal(blob.type, 'audio/wav');
+  assert.equal(fetchCalls, 1);
+  assert.equal(manager.getState().degraded, false);
+  // 预取结果被同句 speak 消费，不再发第二次请求。
+  manager.speak({ id: 'p1', text: '短句', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  assert.equal(fetchCalls, 1);
+  assert.equal(manager.getState().used, 'local');
+  assert.equal(manager.getState().degraded, false);
 });

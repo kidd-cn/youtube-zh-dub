@@ -38,6 +38,11 @@
   const LOCAL_REF_AUDIO_MAX_CHARS = 2800000;
   const LOCAL_REF_AUDIO_MIN_SEC = 3;
   const LOCAL_REF_AUDIO_MAX_SEC = 15;
+  // 本地克隆合成的伸缩超时：按句长 300ms/字 + 1000ms 兜底，下限 3s、上限 15s。
+  const LOCAL_SYNTH_MS_PER_CHAR = 300;
+  const LOCAL_SYNTH_MIN_MS = 3000;
+  const LOCAL_SYNTH_MAX_MS = 15000;
+  const LOCAL_SYNTH_BASE_MS = 1000;
 
   function v(name, displayName, group, extra) {
     return Object.assign({ name: name, displayName: displayName, group: group }, extra || {});
@@ -276,6 +281,17 @@
       },
       clear: function () { if (timer) { clearTimeout(timer); timer = null; } }
     };
+  }
+
+  // 本地克隆合成的伸缩超时（纯函数，供 TTSManager 与测试共用）：
+  // min(maxMs, max(minMs, msPerChar * 字数 + 基础开销 1000ms))。
+  function localSynthTimeoutMsFor(text, opts) {
+    const o = opts || {};
+    const msPerChar = Number(o.msPerChar) > 0 ? Number(o.msPerChar) : LOCAL_SYNTH_MS_PER_CHAR;
+    const minMs = Number(o.minMs) > 0 ? Number(o.minMs) : LOCAL_SYNTH_MIN_MS;
+    const maxMs = Number(o.maxMs) > 0 ? Number(o.maxMs) : LOCAL_SYNTH_MAX_MS;
+    const chars = String(text || '').length;
+    return Math.min(maxMs, Math.max(minMs, msPerChar * chars + LOCAL_SYNTH_BASE_MS));
   }
 
   function wrapFetchError(err, providerId, label, deadline) {
@@ -518,6 +534,32 @@
     return responseBlob(r, 'Azure TTS', 'audio/mpeg');
   }
 
+  // 本地语音克隆引擎：回环 HTTP 服务，参考音频（base64）+ 参考文本驱动克隆音色。
+  // 无鉴权头（本机服务），模型无语速参数，rate 不进请求体。
+  async function synthesizeLocal(settings, payload, deadline, fetchFn) {
+    const s = normalizeTtsSettings(settings);
+    const validation = validateProviderCredentials('local', s);
+    if (!validation.ok) throw ttsError('config', validation.message, { provider: 'local' });
+    const url = (trimString(s.localEndpoint) || defaultLocalEndpoint()) + '/tts';
+    const body = {
+      text: String(payload.text || ''),
+      language: 'zh',
+      ref_audio_b64: s.localRefAudio,
+      ref_text: s.localRefText
+    };
+    const r = await fetchFn(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: deadline.signal
+    });
+    if (!r || !r.ok) {
+      const detail = await readErrorBody(r);
+      throw ttsError('http', '本地引擎 HTTP ' + ((r && r.status) || '错误') + (detail ? '：' + detail : ''), { provider: 'local', status: (r && r.status) || 0, detail: detail });
+    }
+    return responseBlob(r, '本地引擎', 'audio/wav');
+  }
+
   async function synthesizeNaturalTts(provider, settings, payload, options) {
     const o = options || {};
     const fetchFn = o.fetchFn || defaultFetch();
@@ -532,6 +574,7 @@
         if (provider === 'minimax') return synthesizeMiniMax(settings, p, deadline, fetchFn);
         if (provider === 'doubao') return synthesizeDoubao(settings, p, deadline, fetchFn);
         if (provider === 'zhipu') return synthesizeZhipu(settings, p, deadline, fetchFn);
+        if (provider === 'local') return synthesizeLocal(settings, p, deadline, fetchFn);
         return synthesizeAzure(settings, p, deadline, fetchFn);
       });
     } catch (err) {
@@ -692,6 +735,10 @@
       this.firstAudioTimeoutMs = Number(o.firstAudioTimeoutMs) > 0
         ? Number(o.firstAudioTimeoutMs)
         : ((C.AZURE_TTS && C.AZURE_TTS.FIRST_AUDIO_TIMEOUT_MS) || DEFAULT_FIRST_AUDIO_TIMEOUT_MS);
+      // local provider 专用伸缩超时参数（按句长换算，见 localSynthTimeoutMsFor）。
+      this.localSynthMsPerChar = Number(o.localSynthMsPerChar) > 0 ? Number(o.localSynthMsPerChar) : LOCAL_SYNTH_MS_PER_CHAR;
+      this.localSynthMinMs = Number(o.localSynthMinMs) > 0 ? Number(o.localSynthMinMs) : LOCAL_SYNTH_MIN_MS;
+      this.localSynthMaxMs = Number(o.localSynthMaxMs) > 0 ? Number(o.localSynthMaxMs) : LOCAL_SYNTH_MAX_MS;
       this.previewText = (C.AZURE_TTS && C.AZURE_TTS.PREVIEW_TEXT) || '你好，这是一段中文配音试听。';
       this.browser = o.browserTts || new root.YTZH.BrowserSpeechTTS({});
       this.browser.onEvent = (ev) => this._handleBrowserEvent(ev);
@@ -806,6 +853,15 @@
       return voiceFor(provider, this.settings, override);
     }
 
+    // local 引擎合成慢且耗时随句长增长：按句长伸缩，其余 provider 沿用云端首包超时。
+    localTimeoutMs(text) {
+      return localSynthTimeoutMsFor(text, {
+        msPerChar: this.localSynthMsPerChar,
+        minMs: this.localSynthMinMs,
+        maxMs: this.localSynthMaxMs
+      });
+    }
+
     speak(payload) {
       const p = payload || {};
       const data = {
@@ -878,17 +934,20 @@
       const p = data;
       const providerId = provider;
       const startedAt = Date.now();
-      const timeoutMs = this.firstAudioTimeoutMs;
+      const timeoutMs = provider === 'local' ? this.localTimeoutMs(data.text) : this.firstAudioTimeoutMs;
       let settled = false;
-      const fail = (reason) => {
+      // timeoutClass：看门狗/post-synth 超时、synth 抛出的 timeout 错误。
+      // local 的超时不粘性（下一句重试 local）；云端 provider 与其余错误维持粘性降级。
+      const fail = (reason, timeoutClass) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
         settled = true;
-        this._fallbackToBrowser(providerId, defaultVoiceEventError(reason));
+        const nonSticky = timeoutClass === true && providerId === 'local';
+        this._fallbackToBrowser(providerId, defaultVoiceEventError(reason), !nonSticky);
       };
       const mgr = this;
       this._watchdog = setTimeout(function () {
         if (settled || mgr._attempt !== attempt || mgr.activeId !== p.id || mgr._naturalStarted) return;
-        fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒');
+        fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true);
       }, timeoutMs);
 
       const pref = this._takePrefetched(provider, data);
@@ -910,7 +969,7 @@
       Promise.resolve(synth).then((blob) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id || this.activeProvider !== provider) return;
         if (!blob) { fail('合成失败'); return; }
-        if (Date.now() - startedAt > timeoutMs) { fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒'); return; }
+        if (Date.now() - startedAt > timeoutMs) { fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true); return; }
         if (!this.AudioCtor) { fail('当前环境不支持音频播放'); return; }
         const url = this.createObjectUrl(blob);
         let audio;
@@ -962,17 +1021,21 @@
         }
       }).catch((err) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
-        fail(this._reasonFromError(err));
+        fail(this._reasonFromError(err), !!(err && err.code === 'timeout'));
       });
     }
 
-    _fallbackToBrowser(provider, reason) {
+    // sticky=false（local 超时）：本句回退 browser 并记录 fallbackReason 供 popup 展示，
+    // 但不置 degraded/degradedProvider，下一句仍会重试该 provider；其余错误默认粘性降级。
+    _fallbackToBrowser(provider, reason, sticky = true) {
       const p = this.pendingPayload;
       this._attempt += 1;
       this._clearWatchdog();
       this._cleanupAudio();
-      this.degraded = true;
-      this.degradedProvider = provider;
+      if (sticky !== false) {
+        this.degraded = true;
+        this.degradedProvider = provider;
+      }
       this.fallbackReason = String(reason || '语音服务失败');
       this._naturalStarted = false;
       this.activeProvider = 'browser';
@@ -1036,7 +1099,7 @@
         text: text,
         rate: rate,
         voiceName: voice
-      }, { fetchFn: this.fetchFn, timeoutMs: this.firstAudioTimeoutMs }).catch((err) => {
+      }, { fetchFn: this.fetchFn, timeoutMs: provider === 'local' ? this.localTimeoutMs(text) : this.firstAudioTimeoutMs }).catch((err) => {
         record.error = this._reasonFromError(err);
         return null;
       });
@@ -1127,7 +1190,7 @@
           text: text,
           rate: rate,
           voiceName: voice
-        }, { fetchFn: this.fetchFn, timeoutMs: this.firstAudioTimeoutMs });
+        }, { fetchFn: this.fetchFn, timeoutMs: provider === 'local' ? this.localTimeoutMs(text) : this.firstAudioTimeoutMs });
       } catch (err) {
         if (this._attempt === attempt) {
           this.activeId = null;
@@ -1203,6 +1266,7 @@
     normalizeDynamicMiniMaxVoices: normalizeDynamicMiniMaxVoices,
     normalizeAzureVoices: normalizeAzureVoices,
     synthesizeNaturalTts: synthesizeNaturalTts,
+    localSynthTimeoutMsFor: localSynthTimeoutMsFor,
     normalizeTtsSettings: normalizeTtsSettings,
     hexToBlob: hexToBlob,
     base64ToBlob: base64ToBlob,
