@@ -478,3 +478,43 @@ test('ttsEnded with ok=false does not mark the sentence finished', () => {
   s.ttsEnded(5, true);
   assert.equal(s.lastFinishedIndex, -1);
 });
+
+// ---------------------------------------------------------------------------
+// overrun 模式：本地引擎长音频播完再接续，漂移超预算才重同步
+// ---------------------------------------------------------------------------
+
+test('overrun mode lets local audio finish when video moves into the next window', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [3.2, 6], [6.5, 9]
+  ]);
+  s.setOverrunTts(true);
+  s.setTime(0);
+  s.setActive(true);
+  s.markUnit(0, 'ready', '一');
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0]);
+  // 视频走进下一句窗口（3.2s 后）：overrun 不掐断，音频自然播完
+  s.setTime(4.0);
+  assert.equal(s.speaking, true);
+  assert.equal(s.cancelledUtterances, 0);
+  // 漂移超过 3×resyncLagSec（默认 2.5 → 7.5；t > 3 + 7.5 = 10.5）才强制重同步
+  s.setTime(11.0);
+  assert.deepEqual(events.filter((e) => e.type === 'stop'), [{ type: 'stop', reason: 'resync-lag-overrun' }]);
+  assert.equal(s.speaking, false);
+});
+
+test('overrun mode skips missed sentences after audio ends and resumes at the current one', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [3.2, 6], [6.5, 9], [9.5, 12]
+  ]);
+  s.setOverrunTts(true);
+  s.setTime(0);
+  s.setActive(true);
+  s.markUnit(0, 'ready', '一');
+  // 本地音频播到 t=10s 结束（在 10.5s 漂移预算内）：unit1/unit2 窗口已错过
+  s.setTime(10.0);
+  s.ttsEnded(0, true);
+  // unit1: late = 10 - 3.2 > 2 → skip；unit2: late = 10 - 6.5 > 2 → skip；unit3: late = 0.5 ≤ 2 → speak
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0, 3]);
+  assert.equal(s.speakingIndex, 3);
+  assert.equal(s.cancelledUtterances, 0);
+});

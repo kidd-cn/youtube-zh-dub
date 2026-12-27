@@ -632,7 +632,8 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         tabId: tabId,
         id: message.id,
         event: message.event,
-        error: message.error || null
+        error: message.error || null,
+        provider: message.provider || null
       });
     }
     return false;

@@ -25,7 +25,8 @@
       tabId: currentTtsTabId,
       id: ev.id,
       event: ev.event,
-      error: ev.error || null
+      error: ev.error || null,
+      provider: ttsManager.usedProvider || null
     };
     try {
       chrome.runtime.sendMessage(msg, function () { void chrome.runtime.lastError; });

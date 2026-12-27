@@ -96,6 +96,13 @@
       this.pausedForAd = false;
       this.lastFinishedIndex = -1;
       this.cancelledUtterances = 0;
+      this.overrunTts = opts.overrunTts === true;
+    }
+
+    setOverrunTts(v) {
+      // overrun 模式：本地引擎音频比字幕窗长时不掐断（句子完整），漂移超预算才重同步。
+      // 由 content 依据当前播放 Provider（TTS 事件携带）置位。
+      this.overrunTts = v === true;
     }
 
     loadUnits(units) {
@@ -320,14 +327,23 @@
         if (!cur) { this._cancel('missing-unit'); }
         else {
           const curIdx = findUnitIndexAtTime(this.units, t);
-          if (curIdx !== -1 && curIdx > this.speakingIndex) {
-            // Next sentence already started while previous still reading -> drop stale sentence.
-            this._cancel('drop-stale');
+          const inLaterWindow = curIdx !== -1 && curIdx > this.speakingIndex;
+          let keep = false;
+          if (inLaterWindow || (this.overrunTts && curIdx === -1)) {
+            if (this.overrunTts) {
+              // overrun 模式：本地音频自然播完（句子完整），结束后由 late-start 规则
+              // 跳过已错过的时间窗；漂移超过 3×resyncLagSec 才强制重同步。
+              keep = t <= cur.end + this.opts.resyncLagSec * 3;
+              if (!keep) this._cancel('resync-lag-overrun');
+            } else {
+              this._cancel('drop-stale');
+            }
           } else if (t > cur.end + this.opts.resyncLagSec) {
             this._cancel('resync-lag');
           } else {
-            return;
+            keep = true;
           }
+          if (keep) return;
         }
       }
 

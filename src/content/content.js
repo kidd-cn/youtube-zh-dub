@@ -551,6 +551,10 @@
   }
 
   function handleTtsEvent(msg) {
+    // overrun 模式开关跟随「当前这句是谁在播」：本地引擎播时调度器不掐长句。
+    if (msg && scheduler && typeof scheduler.setOverrunTts === 'function') {
+      scheduler.setOverrunTts(msg.provider === 'local');
+    }
     if (!msg || !ttsState.active || msg.id !== ttsState.id) return;
     const idx = ttsState.index;
     if (msg.event === 'start') {
