@@ -68,7 +68,11 @@ def create_app(engine) -> FastAPI:
     @app.get("/health")
     async def health():
         # async def：不占线程池——线程池被排队请求占满时 /health 仍能秒回
-        return {"ok": True, "model_loaded": bool(engine.ready), "engine": ENGINE_ID}
+        return {
+            "ok": True,
+            "model_loaded": bool(engine.ready),
+            "engine": getattr(engine, "model_id", ENGINE_ID),
+        }
 
     @app.post("/tts")
     def tts(payload: Dict[str, Any] = Body(...)):

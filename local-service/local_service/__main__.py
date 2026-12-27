@@ -9,7 +9,7 @@ import argparse
 import uvicorn
 
 from .app import create_app
-from .engine import QwenEngine
+from .engine import DEFAULT_MODEL_ID, QwenEngine
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8377
@@ -21,12 +21,17 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--device", default="mps")
     ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"])
+    ap.add_argument(
+        "--model",
+        default=DEFAULT_MODEL_ID,
+        help="HF 模型 ID。1.7B（默认）音色更佳；0.6B 更快：Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+    )
     args = ap.parse_args()
 
-    engine = QwenEngine(device=args.device, dtype=args.dtype)
+    engine = QwenEngine(model_id=args.model, device=args.device, dtype=args.dtype)
     app = create_app(engine)
 
-    print("模型加载中（首次需下载约 4.2GB）", flush=True)
+    print(f"模型加载中：{args.model}（首次运行含权重下载）", flush=True)
     engine.load()
     print(f"模型就绪，监听 http://{args.host}:{args.port}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

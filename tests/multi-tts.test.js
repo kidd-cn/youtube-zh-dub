@@ -751,76 +751,95 @@ test('TTSManager prefetch for local uses length-scaled timeout and never degrade
   assert.equal(manager.getState().degraded, false);
 });
 
+
 // ---------------------------------------------------------------------------
-// 本地引擎热修：忙时 503 → timeout 类（非粘性）+ 连续超时熔断
+// 本地引擎热修 v2：busy 503 → busy 类（非粘性、不计熔断）；熔断只由真超时驱动
 // ---------------------------------------------------------------------------
 
-test('local busy 503 surfaces as timeout-class error for the non-sticky path', async () => {
+test('local busy 503 surfaces as busy class and never trips the breaker', async () => {
   const fetchFn = async () => ({ ok: false, status: 503, text: async () => 'busy' });
   await assert.rejects(
     () => MT.synthesizeNaturalTts('local', LOCAL_SETTINGS, { text: '测' }, { fetchFn }),
-    (err) => err.code === 'timeout' && /本地引擎忙/.test(err.message)
+    (err) => err.code === 'busy' && /本地引擎忙/.test(err.message)
   );
-});
 
-test('local consecutive timeouts trip circuit breaker into sticky degradation; success resets', async () => {
-  // mode: 'busy' → 503（映射为 timeout 类，非粘性）；'ok' → 快速成功
-  let mode = 'busy';
+  // busy 连续多次不触发熔断（busy 不计数），每句仍重试 local
   let fetchCalls = 0;
-  const audio = Buffer.from('ID3-local-ok');
   const { manager, browser } = makeManager(function () {
     fetchCalls++;
+    return { ok: false, status: 503, text: async () => 'busy' };
+  }, { settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' })) });
+  for (let i = 1; i <= 5; i++) {
+    manager.speak({ id: 'b' + i, text: '第' + i + '句', rate: 1, voiceName: '' });
+    await flush();
+    assert.equal(browser.calls.length, i);
+    assert.equal(manager.getState().degraded, false, 'busy 不应触发熔断');
+  }
+  assert.equal(fetchCalls, 5);
+});
+
+test('local consecutive real timeouts trip circuit breaker; busy does not count; success resets', async () => {
+  // mode: 'hang' → 悬挂（真超时）；'ok' → 快速成功；'busy' → 503
+  let mode = 'hang';
+  const audio = Buffer.from('ID3-local-ok');
+  const { manager, browser } = makeManager(function () {
+    if (mode === 'hang') return new Promise(() => {});
     if (mode === 'busy') return { ok: false, status: 503, text: async () => 'busy' };
     return blobResponse(new Blob([audio], { type: 'audio/wav' }));
   }, {
-    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' }))
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' })),
+    localSynthMsPerChar: 1,
+    localSynthMinMs: 40
   });
 
-  // s1、s2：503 → 非粘性（browser 兜底本句），下一句仍试 local
-  manager.speak({ id: 's1', text: '第一句', rate: 1, voiceName: '' });
-  await flush();
+  // s1、s2：真超时 ×2 → 非粘性
+  manager.speak({ id: 's1', text: '一', rate: 1, voiceName: '' });
+  await sleep(1100);
   assert.equal(browser.calls.length, 1);
   assert.equal(manager.getState().degraded, false);
-  manager.speak({ id: 's2', text: '第二句', rate: 1, voiceName: '' });
-  await flush();
-  assert.equal(browser.calls.length, 2);
+  manager.speak({ id: 's2', text: '二', rate: 1, voiceName: '' });
+  await sleep(1100);
   assert.equal(manager.getState().degraded, false);
 
-  // s3：连续第 3 次超时 → 熔断，置粘性降级
-  manager.speak({ id: 's3', text: '第三句', rate: 1, voiceName: '' });
-  await flush();
-  assert.equal(browser.calls.length, 3);
+  // s3：第 3 次连续真超时 → 熔断
+  manager.speak({ id: 's3', text: '三', rate: 1, voiceName: '' });
+  await sleep(1100);
   let state = manager.getState();
   assert.equal(state.degraded, true);
   assert.match(state.lastFallbackReason, /连续.*超时/);
 
   // s4：粘性中直接走 browser，不再 fetch
-  manager.speak({ id: 's4', text: '第四句', rate: 1, voiceName: '' });
+  manager.speak({ id: 's4', text: '四', rate: 1, voiceName: '' });
   await flush();
   assert.equal(browser.calls.length, 4);
-  assert.equal(fetchCalls, 3);
   assert.equal(manager.getState().degraded, true);
 
-  // 手动恢复 + 切成功：s5 本地成功，熔断计数清零
+  // 恢复 + 本地成功 → 熔断计数清零
   manager.resetDegraded();
   mode = 'ok';
-  manager.speak({ id: 's5', text: '第五句', rate: 1, voiceName: '' });
+  manager.speak({ id: 's5', text: '五', rate: 1, voiceName: '' });
   await flush();
   await flush();
   state = manager.getState();
   assert.equal(state.degraded, false);
   assert.equal(state.used, 'local');
 
-  // s6–s8：再次连续 3 次 503 → 在 s8 熔断
+  // busy ×2 不计数，随后真超时 s8 只算第 1 次，s9 第 2 次，s10 第 3 次熔断
   mode = 'busy';
-  manager.speak({ id: 's6', text: '第六句', rate: 1, voiceName: '' });
+  manager.speak({ id: 's6', text: '六', rate: 1, voiceName: '' });
   await flush();
-  manager.speak({ id: 's7', text: '第七句', rate: 1, voiceName: '' });
+  manager.speak({ id: 's7', text: '七', rate: 1, voiceName: '' });
   await flush();
-  assert.equal(manager.getState().degraded, false, 's7 仍非粘性');
-  manager.speak({ id: 's8', text: '第八句', rate: 1, voiceName: '' });
-  await flush();
+  mode = 'hang';
+  manager.speak({ id: 's8', text: '八', rate: 1, voiceName: '' });
+  await sleep(1100);
+  assert.equal(manager.getState().degraded, false, 'busy 不计数，s8 仅第 1 次真超时');
+  manager.speak({ id: 's9', text: '九', rate: 1, voiceName: '' });
+  await sleep(1100);
+  assert.equal(manager.getState().degraded, false, 's9 仅第 2 次真超时');
+  manager.speak({ id: 's10', text: '十', rate: 1, voiceName: '' });
+  await sleep(1100);
   state = manager.getState();
-  assert.equal(state.degraded, true, 's8 应触发熔断');
+  assert.equal(state.degraded, true, 's10 第 3 次连续真超时，应熔断');
   assert.match(state.lastFallbackReason, /连续.*超时/);
 });

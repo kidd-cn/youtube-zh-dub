@@ -296,7 +296,7 @@
   }
 
   function wrapFetchError(err, providerId, label, deadline) {
-    if (err && (err.code === 'timeout' || err.code === 'http' || err.code === 'protocol' || err.code === 'config' || err.code === 'unknown_provider')) return err;
+    if (err && (err.code === 'timeout' || err.code === 'busy' || err.code === 'http' || err.code === 'protocol' || err.code === 'config' || err.code === 'unknown_provider')) return err;
     if (deadline && deadline.timedOut()) {
       return ttsError('timeout', label + ' 请求超时（>' + Math.round((C.AZURE_TTS && C.AZURE_TTS.FIRST_AUDIO_TIMEOUT_MS || DEFAULT_FIRST_AUDIO_TIMEOUT_MS) / 1000) + ' 秒）', { provider: providerId });
     }
@@ -555,9 +555,9 @@
       signal: deadline.signal
     });
     if (r && r.status === 503) {
-      // 服务端有界排队已满：忙时快速拒绝。归入 timeout 类（非粘性）——本句回浏览器、下一句重试，
-      // 由 TTSManager 的连续超时熔断在持续忙时最终置粘性，避免请求风暴。
-      throw ttsError('timeout', '本地引擎忙，本句跳过', { provider: 'local', status: 503 });
+      // 服务端有界排队已满：忙时快速拒绝。busy 类：非粘性（本句回浏览器、下一句重试），
+      // 但不计入连续超时熔断——忙不是坏，本地引擎忙时有机会就出声。
+      throw ttsError('busy', '本地引擎忙，本句跳过', { provider: 'local', status: 503 });
     }
     if (!r || !r.ok) {
       const detail = await readErrorBody(r);
@@ -944,15 +944,16 @@
       const startedAt = Date.now();
       const timeoutMs = provider === 'local' ? this.localTimeoutMs(data.text) : this.firstAudioTimeoutMs;
       let settled = false;
-      // timeoutClass：看门狗/post-synth 超时、synth 抛出的 timeout 错误。
+      // timeoutClass：看门狗/post-synth 超时、synth 抛出的 timeout/busy 错误。
       // local 的超时不粘性（下一句重试 local）；云端 provider 与其余错误维持粘性降级。
-      const fail = (reason, timeoutClass) => {
+      // streakWorthy=false（busy）：非粘性但不计入熔断——忙不是坏。
+      const fail = (reason, timeoutClass, streakWorthy) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
         settled = true;
         const nonSticky = timeoutClass === true && providerId === 'local';
-        if (nonSticky) {
-          // 连续超时熔断：连续 LOCAL_TIMEOUT_STREAK_LIMIT 次非粘性超时后置粘性降级，
-          // 防止字幕密集时请求风暴堆满服务端队列（「重试当前视频」/切音源恢复）。
+        if (nonSticky && streakWorthy !== false) {
+          // 连续超时熔断：连续 LOCAL_TIMEOUT_STREAK_LIMIT 次真超时后置粘性降级，
+          // 防止慢合成请求风暴堆满服务端队列（「重试当前视频」/切音源恢复）。
           this._localTimeoutStreak += 1;
           if (this._localTimeoutStreak >= LOCAL_TIMEOUT_STREAK_LIMIT) {
             this._localTimeoutStreak = 0;
@@ -965,7 +966,7 @@
       const mgr = this;
       this._watchdog = setTimeout(function () {
         if (settled || mgr._attempt !== attempt || mgr.activeId !== p.id || mgr._naturalStarted) return;
-        fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true);
+        fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true, true);
       }, timeoutMs);
 
       const pref = this._takePrefetched(provider, data);
@@ -987,7 +988,7 @@
       Promise.resolve(synth).then((blob) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id || this.activeProvider !== provider) return;
         if (!blob) { fail('合成失败'); return; }
-        if (Date.now() - startedAt > timeoutMs) { fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true); return; }
+        if (Date.now() - startedAt > timeoutMs) { fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true, true); return; }
         if (!this.AudioCtor) { fail('当前环境不支持音频播放'); return; }
         const url = this.createObjectUrl(blob);
         let audio;
@@ -1040,7 +1041,8 @@
         }
       }).catch((err) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
-        fail(this._reasonFromError(err), !!(err && err.code === 'timeout'));
+        const code = err && err.code;
+        fail(this._reasonFromError(err), code === 'timeout' || code === 'busy', code !== 'busy');
       });
     }
 
