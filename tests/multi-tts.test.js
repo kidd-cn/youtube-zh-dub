@@ -870,13 +870,13 @@ test('local playback rate compensates for slot overflow, capped at 1.6', async (
     settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' })),
     AudioCtor: DurationAudio
   });
-  // 9.8s 音频 / 6s 槽位 = 1.633 → 封顶 1.6
-  DurationAudio.durationSec = 9.8;
+  // 15.0s 音频 / 6s 槽位 = 2.5 → 封顶 2.2
+  DurationAudio.durationSec = 15.0;
   manager.speak({ id: 'p1', text: '长句', rate: 1, voiceName: '', slotSec: 6 });
   await flush();
   await flush();
   const el = DurationAudio.instances[DurationAudio.instances.length - 1];
-  assert.equal(el.playbackRate, 1.6);
+  assert.equal(el.playbackRate, 2.2);
   assert.equal(el.preservesPitch, true);
   el.onended();
 
