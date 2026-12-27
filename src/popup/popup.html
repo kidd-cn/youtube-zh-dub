@@ -92,11 +92,12 @@
           <span class="provider-inline" id="provider-inline"></span>
         </div>
         <div class="provider-row" role="radiogroup" aria-label="音源选择">
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-auto" value="auto"> <span>自动（按优先级选首个已配置：MiniMax → 豆包 → 智谱 → Azure）</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-auto" value="auto"> <span>自动（按优先级选首个已配置：MiniMax → 豆包 → 智谱 → Azure → 本地）</span></label>
           <label class="radio"><input type="radio" name="tts-provider" id="provider-minimax" value="minimax"> <span>MiniMax</span></label>
           <label class="radio"><input type="radio" name="tts-provider" id="provider-doubao" value="doubao"> <span>豆包（火山引擎语音合成）</span></label>
           <label class="radio"><input type="radio" name="tts-provider" id="provider-zhipu" value="zhipu"> <span>智谱 GLM-TTS</span></label>
           <label class="radio"><input type="radio" name="tts-provider" id="provider-azure" value="azure"> <span>Azure Speech</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-local" value="local"> <span>本地引擎（我的声音 · 克隆）</span></label>
           <label class="radio"><input type="radio" name="tts-provider" id="provider-browser" value="browser"> <span>浏览器内置语音</span></label>
         </div>
         <div class="field-hint" id="provider-hint">自动模式按优先级选择首个凭据完整的自然语音服务；失败或首音频超过 3 秒只回退浏览器内置，不会自动改用其他云服务。手动选择会记住。</div>
@@ -198,6 +199,34 @@
         <div class="field-hint" id="azure-voice-hint">从 Azure HTTP 拉取中文音色；未配置或拉取失败时使用内置清单，默认晓晓。</div>
       </div>
 
+      <div class="field provider-block" id="local-field">
+        <div class="field-label-row">
+          <label class="field-label" for="input-local-endpoint">本地引擎（我的声音）</label>
+          <span class="provider-inline" id="local-config-status"></span>
+        </div>
+        <label class="cred-field cred-field-full" for="input-local-endpoint">
+          <span class="cred-label">服务地址（默认 http://127.0.0.1:8377）</span>
+          <input id="input-local-endpoint" class="input" placeholder="http://127.0.0.1:8377" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="field-label-row voice-row">
+          <label class="field-label" for="input-local-ref">参考音频（3–15 秒）</label>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-local-clear">清除</button>
+        </div>
+        <input type="file" id="input-local-ref" class="input" accept="audio/*">
+        <div class="save-note" id="local-ref-note" hidden></div>
+        <label class="cred-field cred-field-full" for="textarea-local-reftext">
+          <span class="cred-label">参考音频文字稿</span>
+          <textarea id="textarea-local-reftext" class="input" rows="3" placeholder="参考音频的逐字文字稿" spellcheck="false"></textarea>
+        </label>
+        <div class="field-label-row voice-row">
+          <label class="field-label" for="select-local-voice">本地音色</label>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-local">试听</button>
+        </div>
+        <select id="select-local-voice" class="input select"></select>
+        <div class="key-status" id="local-health-status" aria-live="polite">检测中…</div>
+        <div class="field-hint">录制约 10 秒安静环境自然说话 + 逐字文字稿；3–15 秒；仅发送至本机 127.0.0.1。需先运行仓库 local-service/（v1 仅 macOS）。</div>
+      </div>
+
       <div class="field provider-block" id="browser-voice-field">
         <div class="field-label-row">
           <label class="field-label" for="select-voice">中文音色（浏览器语音）</label>
@@ -261,6 +290,7 @@
   <script src="../shared/constants.js"></script>
   <script src="../shared/util.js"></script>
   <script src="../shared/settings.js"></script>
+  <script src="../shared/asr.js"></script>
   <script src="../shared/multi-tts.js"></script>
   <script src="./popup.js"></script>
 </body>

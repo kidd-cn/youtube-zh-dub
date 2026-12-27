@@ -14,13 +14,14 @@
   let pollTimer = null;
   let backgroundInfo = null;
 
-  const NATURAL_PROVIDERS = ['minimax', 'doubao', 'zhipu', 'azure'];
+  const NATURAL_PROVIDERS = ['minimax', 'doubao', 'zhipu', 'azure', 'local'];
   const PROVIDER_LABELS = {
     auto: '自动',
     minimax: 'MiniMax',
     doubao: '豆包',
     zhipu: '智谱 TTS',
     azure: 'Azure Speech',
+    local: '本地引擎',
     browser: '浏览器内置'
   };
   const VOICE_FIELDS = {
@@ -39,6 +40,10 @@
     azure: {
       provider: 'azure', select: 'select-azure-voice', previewBtn: 'btn-preview-voice',
       hint: 'azure-voice-hint', setting: 'azureVoiceName', defaultVoice: 'zh-CN-XiaoxiaoNeural'
+    },
+    local: {
+      provider: 'local', select: 'select-local-voice', previewBtn: 'btn-preview-local',
+      hint: null, setting: 'localVoiceName', defaultVoice: 'my-voice'
     }
   };
 
@@ -136,6 +141,20 @@
     }
   }
 
+  // Blob -> base64（去掉 data URL 前缀），用于参考音频 WAV 的本地存储。
+  function blobToBase64(blob) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function () {
+        const result = String(reader.result || '');
+        const idx = result.indexOf(',');
+        resolve(idx >= 0 ? result.slice(idx + 1) : result);
+      };
+      reader.onerror = function () { reject(new Error('读取音频数据失败')); };
+      reader.readAsDataURL(blob);
+    });
+  }
+
   function apiKeyInfo(value) {
     if (Y.describeApiKey) return Y.describeApiKey(value);
     const key = String(value || '').trim();
@@ -186,7 +205,8 @@
       minimax: 'minimax-config-status',
       doubao: 'doubao-config-status',
       zhipu: 'zhipu-config-status',
-      azure: 'azure-config-status'
+      azure: 'azure-config-status',
+      local: 'local-config-status'
     };
     NATURAL_PROVIDERS.forEach(function (p) {
       const el = $(statusIds[p]);
@@ -229,7 +249,7 @@
     $('range-rate').value = String(rate);
     $('rate-value').textContent = rate.toFixed(2) + 'x';
     const provider = settings.ttsProvider || 'auto';
-    ['auto', 'minimax', 'doubao', 'zhipu', 'azure', 'browser'].forEach(function (p) {
+    ['auto', 'minimax', 'doubao', 'zhipu', 'azure', 'local', 'browser'].forEach(function (p) {
       const el = $('provider-' + p);
       if (el) el.checked = provider === p;
     });
@@ -241,6 +261,8 @@
     $('input-doubao-token').value = settings.doubaoAccessToken || '';
     $('input-doubao-cluster').value = settings.doubaoCluster || 'volcano_tts';
     $('input-zhipu-key').value = settings.zhipuApiKey || '';
+    $('input-local-endpoint').value = settings.localEndpoint || '';
+    $('textarea-local-reftext').value = settings.localRefText || '';
     renderProviderConfigStatus();
     renderApiKeyStatus();
   }
@@ -539,7 +561,7 @@
     if (state.degraded) {
       warn = true;
       const failed = state.degradedProvider || (preferred !== 'browser' ? preferred : selection);
-      text = '音源：浏览器内置（' + providerLabel(failed) + ' 已降级：' + (state.lastFallbackReason || '服务不可用') +
+      text = '音源：浏览器内置（' + providerLabel(failed) + ' 已降级，最近回退原因：' + (state.lastFallbackReason || '服务不可用') +
         '；点击“重试当前视频”或切换音源后重试）';
     } else if (current === 'browser' && preferred !== 'browser') {
       warn = true;
@@ -583,6 +605,34 @@
   async function pollProviderState() {
     const resp = await sendBackground({ type: M.TTS_PROVIDER_STATE });
     if (resp) renderProviderState(resp);
+  }
+
+  function localHealthErrorText(error) {
+    if (!error) return '';
+    if (typeof error === 'string') return error;
+    return String(error.message || error.detail || '');
+  }
+
+  // 本地引擎健康检查：running:false 是查询成功的结果（服务未启动），只有路由本身失败才 ok:false。
+  async function pollLocalHealth() {
+    const el = $('local-health-status');
+    if (!el) return;
+    const endpointInput = $('input-local-endpoint');
+    const endpoint = (endpointInput && endpointInput.value.trim()) || settings.localEndpoint || '';
+    const resp = await sendBackground({ type: M.TTS_LOCAL_HEALTH, endpoint: endpoint });
+    if (resp && resp.ok && resp.running) {
+      if (resp.modelLoaded) {
+        el.className = 'key-status ok';
+        el.textContent = '服务运行中 · 模型已加载';
+      } else {
+        el.className = 'key-status warn';
+        el.textContent = '服务运行中 · 模型加载中（首次需数分钟）';
+      }
+      return;
+    }
+    const detail = localHealthErrorText(resp && resp.error);
+    el.className = 'key-status err';
+    el.textContent = '服务未运行：请在仓库 local-service/ 目录运行 ./run.sh' + (detail ? '（' + detail + '）' : '');
   }
 
   async function refreshCacheStats() {
@@ -756,18 +806,34 @@
         });
       } else if (provider === 'zhipu') {
         settings = await saveSettings({ zhipuApiKey: $('input-zhipu-key').value.trim() });
+      } else if (provider === 'local') {
+        const typedEndpoint = $('input-local-endpoint').value.trim();
+        settings = await saveSettings({
+          localEndpoint: typedEndpoint,
+          localRefText: $('textarea-local-reftext').value.trim()
+        });
+        // 复用共享校验：仅当 typedEndpoint 非法时 code 为 invalid_config
+        // （refAudio/refText 用占位值跳过必填检查；saveSettings 内部已把非法地址回退为默认值）。
+        const probe = Object.assign({}, settings, { localRefAudio: 'x', localRefText: 'x', localEndpoint: typedEndpoint });
+        const v = Y.validateProviderCredentials ? Y.validateProviderCredentials('local', probe) : { ok: true };
+        if (typedEndpoint && v && v.code === 'invalid_config') {
+          showNote($('provider-note'), '本地引擎地址仅支持 http(s)://127.0.0.1 或 localhost，已回退默认地址', true);
+          setTimeout(function () { showNote($('provider-note'), '', false); }, 3200);
+        }
       }
       renderSettings();
       loadProviderVoices(provider);
       await sendTab({ type: M.SETTINGS_CHANGED });
       await pollProviderState();
+      if (provider === 'local') pollLocalHealth();
     }
 
     const CREDENTIAL_INPUTS = {
       minimax: ['input-minimax-key', 'input-minimax-group'],
       doubao: ['input-doubao-appid', 'input-doubao-token', 'input-doubao-cluster'],
       zhipu: ['input-zhipu-key'],
-      azure: ['input-azure-key', 'input-azure-region']
+      azure: ['input-azure-key', 'input-azure-region'],
+      local: ['input-local-endpoint', 'textarea-local-reftext']
     };
     Object.keys(CREDENTIAL_INPUTS).forEach(function (provider) {
       CREDENTIAL_INPUTS[provider].forEach(function (id) {
@@ -775,6 +841,57 @@
         if (!el) return;
         el.addEventListener('change', function () { saveProviderCredentials(provider); });
       });
+    });
+
+    // 参考音频上传：任意格式（m4a/mp3/wav）解码后统一转 16k 单声道 WAV base64 再校验存储。
+    // 校验失败不保存；成功保存后显示时长。
+    $('input-local-ref').addEventListener('change', async function (e) {
+      const input = e.target;
+      const file = input.files && input.files[0];
+      const note = $('local-ref-note');
+      if (!file || !note) return;
+      showNote(note, '正在转换参考音频（16k 单声道 WAV）…', false);
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const ctx = new AudioContext();
+        let audio;
+        try {
+          audio = await ctx.decodeAudioData(arrayBuffer);
+        } finally {
+          try { ctx.close(); } catch (closeErr) { void closeErr; }
+        }
+        const frames = Math.max(1, Math.ceil(audio.duration * 16000));
+        const offline = new OfflineAudioContext(1, frames, 16000);
+        const source = offline.createBufferSource();
+        source.buffer = audio;
+        source.connect(offline.destination);
+        source.start();
+        const rendered = await offline.startRendering();
+        const wav = Y.encodeWavPcm16(rendered.getChannelData(0), 16000);
+        const base64 = await blobToBase64(new Blob([wav], { type: 'audio/wav' }));
+        const check = Y.validateLocalRefAudio(audio.duration, base64.length);
+        if (!check.ok) {
+          input.value = '';
+          showNote(note, '参考音频未保存：' + (check.message || '校验未通过'), true);
+          return;
+        }
+        const refText = String($('textarea-local-reftext').value || '').trim() || String(settings.localRefText || '').trim();
+        settings = await saveSettings({ localRefAudio: base64, localRefText: refText });
+        renderProviderConfigStatus();
+        showNote(note, '已保存（' + audio.duration.toFixed(1) + ' 秒）', false);
+        pollLocalHealth();
+      } catch (err) {
+        input.value = '';
+        showNote(note, '参考音频转换失败：' + String((err && err.message) || err), true);
+      }
+    });
+
+    $('btn-local-clear').addEventListener('click', async function () {
+      settings = await saveSettings({ localRefAudio: '', localRefText: '' });
+      const refInput = $('input-local-ref');
+      if (refInput) refInput.value = '';
+      renderSettings();
+      showNote($('local-ref-note'), '已清除参考音频与文字稿', false);
     });
 
     const providerRadios = document.querySelectorAll('input[name="tts-provider"]');
@@ -945,6 +1062,7 @@
     refreshCacheStats();
     checkBackground();
     pollProviderState();
+    pollLocalHealth();
   }
 
   document.addEventListener('DOMContentLoaded', init);

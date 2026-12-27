@@ -17,7 +17,9 @@
     "https://open.bigmodel.cn/*",
     "https://api.minimax.io/*",
     "https://openspeech.bytedance.com/*",
-    "https://*.tts.speech.microsoft.com/*"
+    "https://*.tts.speech.microsoft.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "background": {
     "service_worker": "src/background/service-worker.js"
