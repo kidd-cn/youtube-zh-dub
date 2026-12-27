@@ -278,7 +278,7 @@
       currentTtsTabId = msg.tabId != null ? msg.tabId : null;
       bootSettingsPromise.then(function () {
         try {
-          ttsManager.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: msg.voiceName || '' });
+          ttsManager.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: msg.voiceName || '', slotSec: msg.slotSec });
           sendResponse({ ok: true });
         } catch (e) {
           sendResponse({ ok: false, error: (e && e.message) || String(e) });

@@ -424,7 +424,8 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
           id: message.id,
           text: message.text,
           rate: message.rate,
-          voiceName: message.voiceName || ''
+          voiceName: message.voiceName || '',
+          slotSec: message.slotSec
         });
       });
       return res || { ok: true };

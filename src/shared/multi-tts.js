@@ -32,6 +32,7 @@
   };
   const DEFAULT_FIRST_AUDIO_TIMEOUT_MS = 3000;
   const LOCAL_TIMEOUT_STREAK_LIMIT = 3; // 连续超时熔断阈值：N 次非粘性超时后置粘性降级
+  const LOCAL_MAX_PLAYBACK_RATE = 1.6; // 本地音频槽位补偿的播放变速上限（preservesPitch 基本不变调）
   const VOICES_TIMEOUT_MS = 6000;
   // 本地语音克隆引擎（v1 仅 macOS AS）：地址仅允许本机回环；参考音频时长 3–15 秒，
   // base64 字符数上限 2,800,000（超出置空，防止存储无限膨胀）。
@@ -876,7 +877,8 @@
         id: p.id,
         text: String(p.text || ''),
         rate: Number(p.rate) || 1,
-        voiceName: trimString(p.voiceName)
+        voiceName: trimString(p.voiceName),
+        slotSec: Number(p.slotSec) > 0 ? Number(p.slotSec) : 0
       };
       this._abortActive();
       if (!data.text) {
@@ -995,6 +997,22 @@
         try { audio = new this.AudioCtor(url); } catch (e) { this.revokeObjectUrl(url); fail('音频播放初始化失败'); return; }
         this.currentAudio = audio;
         this.currentAudioUrl = url;
+        if (provider === 'local') {
+          // 槽位补偿：本地引擎无语速参数，按 实际音频时长/字幕槽位 提升播放速率，
+          // 句子完整播完而非被下一句掐断（preservesPitch 默认变速基本不变调）。
+          // 槽位未知时退回调度器的估算语速补偿。
+          const slotSec = Number(data.slotSec) > 0 ? Number(data.slotSec) : 0;
+          let pr = 1;
+          if (slotSec > 0 && isFinite(audio.duration) && audio.duration > 0) {
+            pr = Math.max(1, Math.min(LOCAL_MAX_PLAYBACK_RATE, audio.duration / slotSec));
+          } else if (data.rate > 1) {
+            pr = Math.min(LOCAL_MAX_PLAYBACK_RATE, data.rate);
+          }
+          if (pr > 1) {
+            try { audio.preservesPitch = true; } catch (e) {}
+            try { audio.playbackRate = pr; } catch (e) {}
+          }
+        }
         let started = false;
         const markStarted = () => {
           if (settled || started || this._attempt !== attempt || this.activeId !== p.id) return;

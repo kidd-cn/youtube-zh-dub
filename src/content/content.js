@@ -598,7 +598,9 @@
       id: id,
       text: unit.translation,
       rate: rate,
-      voiceName: settings.voiceName || ''
+      voiceName: settings.voiceName || '',
+      // 字幕槽位时长：本地引擎无语速参数，播放端按 实际音频时长/槽位 自适应变速（preservesPitch）
+      slotSec: Math.max(0.3, (unit.end || 0) - (unit.start || 0))
     }).then(function (resp) {
       if (ttsState.id !== id) return;
       if (!resp || resp.ok === false) {

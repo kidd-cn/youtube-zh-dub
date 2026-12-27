@@ -843,3 +843,73 @@ test('local consecutive real timeouts trip circuit breaker; busy does not count;
   assert.equal(state.degraded, true, 's10 第 3 次连续真超时，应熔断');
   assert.match(state.lastFallbackReason, /连续.*超时/);
 });
+
+// ---------------------------------------------------------------------------
+// 本地引擎槽位补偿：playbackRate = 实际音频时长 / 槽位（上限 1.6，preservesPitch）
+// ---------------------------------------------------------------------------
+
+class DurationAudio {
+  constructor(src) {
+    this.src = src;
+    this.duration = DurationAudio.durationSec;
+    this.playbackRate = 1;
+    this.preservesPitch = false;
+    DurationAudio.instances.push(this);
+  }
+  play() { if (this.onplaying) this.onplaying(); return Promise.resolve(); }
+  pause() {}
+}
+DurationAudio.instances = [];
+DurationAudio.durationSec = 9.8;
+
+test('local playback rate compensates for slot overflow, capped at 1.6', async () => {
+  const audioBuf = Buffer.from('ID3-slot');
+  const { manager } = makeManager(async () => {
+    return blobResponse(new Blob([audioBuf], { type: 'audio/wav' }));
+  }, {
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' })),
+    AudioCtor: DurationAudio
+  });
+  // 9.8s 音频 / 6s 槽位 = 1.633 → 封顶 1.6
+  DurationAudio.durationSec = 9.8;
+  manager.speak({ id: 'p1', text: '长句', rate: 1, voiceName: '', slotSec: 6 });
+  await flush();
+  await flush();
+  const el = DurationAudio.instances[DurationAudio.instances.length - 1];
+  assert.equal(el.playbackRate, 1.6);
+  assert.equal(el.preservesPitch, true);
+  el.onended();
+
+  // 7.0s / 6s = 1.167 → 不封顶
+  DurationAudio.durationSec = 7.0;
+  manager.speak({ id: 'p2', text: '短一点', rate: 1, voiceName: '', slotSec: 6 });
+  await flush();
+  await flush();
+  const el2 = DurationAudio.instances[DurationAudio.instances.length - 1];
+  assert.ok(Math.abs(el2.playbackRate - 7 / 6) < 1e-9, `期望 7/6，实际 ${el2.playbackRate}`);
+  el2.onended();
+});
+
+test('local without slotSec falls back to payload rate as playback compensation', async () => {
+  const audioBuf = Buffer.from('ID3-slot2');
+  const { manager } = makeManager(async () => {
+    return blobResponse(new Blob([audioBuf], { type: 'audio/wav' }));
+  }, {
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' })),
+    AudioCtor: DurationAudio
+  });
+  DurationAudio.durationSec = 9.8; // 无槽位时不可用（走 fallback）
+  manager.speak({ id: 'f1', text: '句子', rate: 1.3, voiceName: '' }); // 无 slotSec
+  await flush();
+  await flush();
+  const el = DurationAudio.instances[DurationAudio.instances.length - 1];
+  assert.equal(el.playbackRate, 1.3, '退回调度器估算语速 1.3');
+  el.onended();
+
+  // 完全无补偿场景：rate ≤1 且无槽位 → 不变速
+  manager.speak({ id: 'f2', text: '句子', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  const el2 = DurationAudio.instances[DurationAudio.instances.length - 1];
+  assert.equal(el2.playbackRate, 1);
+});
