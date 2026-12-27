@@ -765,6 +765,7 @@
       this._previewSeq = 0;
       this._attempt = 0;
       this._localTimeoutStreak = 0;
+      this._localSynthPerCharMs = [];
       this._watchdog = null;
       this._naturalStarted = false;
     }
@@ -863,12 +864,32 @@
     }
 
     // local 引擎合成慢且耗时随句长增长：按句长伸缩，其余 provider 沿用云端首包超时。
-    localTimeoutMs(text) {
-      return localSynthTimeoutMsFor(text, {
+    // 自适应层：从最近几次真实合成耗时（毫秒/字，EWMA 窗口 5）学习实际节奏并放宽预算——
+    // overrun 模式下音频晚到也会完整播出，等比掐掉更划算。
+    localDeadlineMs(text) {
+      const chars = Math.max(1, String(text || '').length);
+      let ms = localSynthTimeoutMsFor(text, {
         msPerChar: this.localSynthMsPerChar,
         minMs: this.localSynthMinMs,
         maxMs: this.localSynthMaxMs
       });
+      const samples = this._localSynthPerCharMs;
+      if (samples.length >= 2) {
+        const avg = samples.reduce(function (a, b) { return a + b; }, 0) / samples.length;
+        ms = Math.max(ms, avg * chars * 1.5 + 1500);
+        ms = Math.min(ms, this.localSynthMaxMs * 1.5);
+      }
+      return Math.round(ms);
+    }
+
+    _recordLocalSynthSample(text, wallMs) {
+      const chars = Math.max(1, String(text || '').length);
+      this._localSynthPerCharMs.push(wallMs / chars);
+      if (this._localSynthPerCharMs.length > 5) this._localSynthPerCharMs.shift();
+    }
+
+    localTimeoutMs(text) {
+      return this.localDeadlineMs(text);
     }
 
     speak(payload) {
@@ -989,6 +1010,7 @@
 
       Promise.resolve(synth).then((blob) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id || this.activeProvider !== provider) return;
+        if (provider === 'local') this._recordLocalSynthSample(data.text, Date.now() - startedAt);
         if (!blob) { fail('合成失败'); return; }
         if (Date.now() - startedAt > timeoutMs) { fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true, true); return; }
         if (!this.AudioCtor) { fail('当前环境不支持音频播放'); return; }
@@ -1065,6 +1087,10 @@
       }).catch((err) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
         const code = err && err.code;
+        if (provider === 'local' && code === 'timeout') {
+          // 真超时的样本按当前预算封顶记录：预算随之逐步自放宽，而不是永远停在旧值
+          this._recordLocalSynthSample(data.text, timeoutMs);
+        }
         fail(this._reasonFromError(err), code === 'timeout' || code === 'busy', code !== 'busy');
       });
     }

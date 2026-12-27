@@ -913,3 +913,48 @@ test('local without slotSec falls back to payload rate as playback compensation'
   const el2 = DurationAudio.instances[DurationAudio.instances.length - 1];
   assert.equal(el2.playbackRate, 1);
 });
+
+// ---------------------------------------------------------------------------
+// 自适应 deadline：从最近真实合成耗时（毫秒/字）放宽本地预算
+// ---------------------------------------------------------------------------
+
+test('local deadline adapts upward from recent synth samples', async () => {
+  let fetchCalls = 0;
+  const audio = Buffer.from('ID3-adaptive');
+  const { manager } = makeManager(async () => {
+    fetchCalls++;
+    await sleep(150); // 2 字句 → ~75ms/字 的慢样本
+    return blobResponse(new Blob([audio], { type: 'audio/wav' }));
+  }, {
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' }))
+  });
+  // 无样本时 = 名义公式
+  const nominal = manager.localDeadlineMs('字'.repeat(40)); // 300*40+1000 = 13000
+  assert.equal(nominal, 13000);
+
+  // 两次成功合成（各 ~150ms）→ 样本 ~75ms/字
+  manager.speak({ id: 'a1', text: '测试', rate: 1, voiceName: '', slotSec: 6 });
+  await sleep(250); await flush();
+  manager.speak({ id: 'a2', text: '测试', rate: 1, voiceName: '', slotSec: 6 });
+  await sleep(250); await flush();
+  // 自适应 = max(13000, 75×40×1.5 + 1500 = 6000) = 13000——样本比公式快时不放宽
+  assert.equal(manager.localDeadlineMs('字'.repeat(40)), 13000);
+});
+
+test('local deadline widens when recent samples are slower than the nominal formula', async () => {
+  const audio = Buffer.from('ID3-slow');
+  const { manager } = makeManager(async () => {
+    await sleep(800); // 2 字句 → ~400ms/字 的慢样本（0.6B 忙时节奏）
+    return blobResponse(new Blob([audio], { type: 'audio/wav' }));
+  }, {
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' }))
+  });
+  manager.speak({ id: 'w1', text: '测试', rate: 1, voiceName: '', slotSec: 6 });
+  await sleep(900); await flush();
+  manager.speak({ id: 'w2', text: '测试', rate: 1, voiceName: '', slotSec: 6 });
+  await sleep(900); await flush();
+  // 名义 13000；自适应 = max(13000, 400×40×1.5 + 1500 = 25500) → 上限 15000×1.5 = 22500
+  assert.equal(manager.localDeadlineMs('字'.repeat(40)), 22500);
+  // 短句也按同一 per-char 样本放宽：2 字 → max(3000, 400×2×1.5+1500=2700) = 3000（minMs 托底）
+  assert.equal(manager.localDeadlineMs('测试'), 3000);
+});
