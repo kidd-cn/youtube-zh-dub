@@ -282,6 +282,71 @@ test('voice lists: MiniMax/Azure dynamic grouping with static fallback; Doubao/Z
   assert.ok(azFallback.voices.some((v) => v.name === 'zh-CN-XiaoxiaoNeural'));
 });
 
+// —— 本地语音克隆（local）Provider 注册面 ——
+test('local provider joins priority after azure without preempting configured cloud providers', () => {
+  assert.deepEqual(MT.TTS_PROVIDER_PRIORITY, ['minimax', 'doubao', 'zhipu', 'azure', 'local']);
+  assert.equal(MT.TTS_PROVIDER_LABELS.local, '本地引擎（我的声音）');
+  assert.equal(MT.TTS_PROVIDER_LABELS.auto, '自动（MiniMax → 豆包 → 智谱 → Azure → 本地）');
+  // 仅 local 配置 → auto 选中 local
+  const onlyLocal = MT.normalizeTtsSettings({ localRefAudio: 'a', localRefText: 'b' });
+  assert.equal(MT.selectTtsProvider(onlyLocal), 'local');
+  // BASE（云端全配）+ local → auto 仍由 minimax 优先
+  const basePlusLocal = MT.normalizeTtsSettings(Object.assign({}, BASE, { localRefAudio: 'a', localRefText: 'b' }));
+  assert.equal(MT.selectTtsProvider(basePlusLocal), 'minimax');
+  // 手动 local 且无参考音频 → 回退 browser
+  assert.equal(MT.selectTtsProvider(MT.normalizeTtsSettings({ ttsProvider: 'local' })), 'browser');
+  // configuredProviders 顺序：local 在 azure 之后
+  assert.deepEqual(MT.configuredProviders(basePlusLocal), ['minimax', 'doubao', 'zhipu', 'azure', 'local']);
+});
+
+test('local credential validation requires reference audio/text and loopback endpoint', () => {
+  const noAudio = MT.validateProviderCredentials('local', { localRefText: 'b', localEndpoint: 'http://127.0.0.1:8377' });
+  assert.equal(noAudio.ok, false);
+  assert.equal(noAudio.code, 'missing_credentials');
+  const noText = MT.validateProviderCredentials('local', { localRefAudio: 'a', localEndpoint: 'http://127.0.0.1:8377' });
+  assert.equal(noText.ok, false);
+  assert.equal(noText.code, 'missing_credentials');
+  const badEndpoint = MT.validateProviderCredentials('local', { localRefAudio: 'a', localRefText: 'b', localEndpoint: 'https://example.com/x' });
+  assert.equal(badEndpoint.ok, false);
+  assert.equal(badEndpoint.code, 'invalid_config');
+  assert.equal(MT.validateProviderCredentials('local', { localRefAudio: 'a', localRefText: 'b', localEndpoint: 'http://127.0.0.1:8377' }).ok, true);
+  assert.equal(MT.validateProviderCredentials('local', { localRefAudio: 'a', localRefText: 'b', localEndpoint: 'http://localhost:9000/' }).ok, true);
+  // 空地址按默认回环处理（与 doubaoCluster 空值回退一致）
+  assert.equal(MT.validateProviderCredentials('local', { localRefAudio: 'a', localRefText: 'b' }).ok, true);
+});
+
+test('normalizeTtsSettings fills local defaults, strips endpoint slash, drops oversized ref audio', () => {
+  const empty = MT.normalizeTtsSettings({});
+  assert.equal(empty.localEndpoint, 'http://127.0.0.1:8377');
+  assert.equal(empty.localVoiceName, 'my-voice');
+  assert.equal(MT.normalizeTtsSettings({ localEndpoint: 'http://127.0.0.1:9000/' }).localEndpoint, 'http://127.0.0.1:9000');
+  assert.equal(MT.normalizeTtsSettings({ localEndpoint: 'https://example.com/x' }).localEndpoint, 'http://127.0.0.1:8377');
+  assert.equal(MT.normalizeTtsSettings({ localVoiceName: '  ' }).localVoiceName, 'my-voice');
+  assert.equal(MT.normalizeTtsSettings({ localRefAudio: '  abc  ' }).localRefAudio, 'abc');
+  assert.equal(MT.normalizeTtsSettings({ localRefAudio: 'a'.repeat(2800001) }).localRefAudio, '');
+});
+
+test('validateLocalRefAudio enforces 3–15 秒 duration and 2,800,000 char cap', () => {
+  const tooShort = MT.validateLocalRefAudio(2.5, 100);
+  assert.equal(tooShort.ok, false);
+  assert.match(tooShort.message, /秒/);
+  assert.equal(MT.validateLocalRefAudio(16, 100).ok, false);
+  assert.equal(MT.validateLocalRefAudio(10, 100).ok, true);
+  assert.equal(MT.validateLocalRefAudio(10, 3000000).ok, false);
+});
+
+test('local provider voices are served from the static registry', async () => {
+  const s = MT.normalizeTtsSettings({ localRefAudio: 'a', localRefText: 'b' });
+  const result = await MT.getProviderVoices('local', s);
+  assert.equal(result.ok, true);
+  assert.equal(result.source, 'static');
+  assert.equal(result.voices.length, 1);
+  assert.equal(result.voices[0].name, 'my-voice');
+  assert.equal(result.voices[0].displayName, '我的声音（克隆）');
+  assert.equal(result.voices[0].group, '本地引擎');
+  assert.equal(result.voices[0].default, true);
+});
+
 class FakeBrowserTTS {
   constructor() {
     this.onEvent = () => {};

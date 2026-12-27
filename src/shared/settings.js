@@ -7,7 +7,9 @@
   const C = root.YTZH || (typeof require === 'function' ? require('./constants.js') : {});
   const U = root.YTZH && root.YTZH.clamp ? root.YTZH : (typeof require === 'function' ? require('./util.js') : {});
 
-  const PROVIDER_VALUES = ['auto', 'minimax', 'doubao', 'zhipu', 'azure', 'browser'];
+  const PROVIDER_VALUES = ['auto', 'minimax', 'doubao', 'zhipu', 'azure', 'local', 'browser'];
+  // localRefAudio base64 最大字符数（约 2,800,000；超出直接置空，防止存储无限膨胀）。
+  const LOCAL_REF_AUDIO_MAX_CHARS = 2800000;
 
   function sanitizeSettings(input, base) {
     const defaults = Object.assign({}, C.DEFAULT_SETTINGS, base || {});
@@ -23,10 +25,13 @@
       'minimaxApiKey', 'minimaxGroupId', 'minimaxVoiceName',
       'doubaoAppId', 'doubaoAccessToken', 'doubaoVoiceName',
       'zhipuApiKey', 'zhipuVoiceName',
-      'azureSpeechKey', 'azureVoiceName'
+      'azureSpeechKey', 'azureVoiceName',
+      'localEndpoint', 'localRefAudio', 'localRefText', 'localVoiceName'
     ].forEach(function (key) {
       if (typeof src[key] === 'string') out[key] = src[key].trim();
     });
+    out.localEndpoint = sanitizeLocalEndpoint(out.localEndpoint);
+    if (out.localRefAudio.length > LOCAL_REF_AUDIO_MAX_CHARS) out.localRefAudio = '';
     if (typeof src.doubaoCluster === 'string') {
       const cluster = src.doubaoCluster.trim();
       out.doubaoCluster = cluster || (C.DEFAULT_SETTINGS && C.DEFAULT_SETTINGS.doubaoCluster) || 'volcano_tts';
@@ -56,6 +61,15 @@
   function sanitizeAzureRegion(value) {
     const region = String(value || '').trim().toLowerCase();
     return /^[a-z0-9]+$/.test(region) ? region : '';
+  }
+
+  // 本地引擎地址仅允许指向本机回环（127.0.0.1 / localhost），其余一律回退默认值。
+  function sanitizeLocalEndpoint(value) {
+    const endpoint = String(value || '').trim();
+    if (!/^https?:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?\/?$/.test(endpoint)) {
+      return (C.DEFAULT_SETTINGS && C.DEFAULT_SETTINGS.localEndpoint) || 'http://127.0.0.1:8377';
+    }
+    return endpoint.replace(/\/$/, '');
   }
 
   function mergeSettings(current, partial) {
@@ -115,6 +129,7 @@
     sanitizeSettings: sanitizeSettings,
     migrateSettings: migrateSettings,
     sanitizeAzureRegion: sanitizeAzureRegion,
+    sanitizeLocalEndpoint: sanitizeLocalEndpoint,
     mergeSettings: mergeSettings,
     getSettings: getSettings,
     saveSettings: saveSettings,

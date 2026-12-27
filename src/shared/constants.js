@@ -60,7 +60,12 @@
       zhipuApiKey: '', zhipuVoiceName: 'tongtong',
       azureSpeechKey: '',
       azureRegion: '',
-      azureVoiceName: 'zh-CN-XiaoxiaoNeural' // 默认音色：晓晓（PRD §4.2）
+      azureVoiceName: 'zh-CN-XiaoxiaoNeural', // 默认音色：晓晓（PRD §4.2）
+      // 本地语音克隆引擎（v1 仅 macOS AS）
+      localEndpoint: 'http://127.0.0.1:8377',
+      localRefAudio: '',
+      localRefText: '',
+      localVoiceName: 'my-voice'
     },
 
     // Azure Speech REST TTS. Subscription keys are supplied by the user and only stored locally.
@@ -170,6 +175,9 @@
       OFFSCREEN_GET_PROVIDER_STATE: 'OFFSCREEN_GET_PROVIDER_STATE',
       OFFSCREEN_TTS_PREVIEW: 'OFFSCREEN_TTS_PREVIEW',
       OFFSCREEN_TTS_RESET_DEGRADED: 'OFFSCREEN_TTS_RESET_DEGRADED',
+      // 本地语音克隆引擎健康检查（background <-> offscreen / local-service）
+      TTS_LOCAL_HEALTH: 'TTS_LOCAL_HEALTH',
+      OFFSCREEN_TTS_LOCAL_HEALTH: 'OFFSCREEN_TTS_LOCAL_HEALTH',
       // offscreen documents have no chrome.storage: the service worker pushes TTS settings
       // (provider / voices) on change, and answers the offscreen's boot-time query.
       OFFSCREEN_APPLY_TTS_SETTINGS: 'OFFSCREEN_APPLY_TTS_SETTINGS',

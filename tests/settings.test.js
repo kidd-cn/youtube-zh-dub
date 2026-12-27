@@ -66,6 +66,32 @@ test('sanitizeSettings handles all provider fields and rejects invalid providers
   assert.equal(S.sanitizeSettings({ azureRegion: 'eastasia.evil' }).azureRegion, '');
 });
 
+test('sanitizeSettings registers local voice-clone fields with loopback endpoint guard', () => {
+  // 手动 local 与合法 local 字段全部保留
+  const s = S.sanitizeSettings({
+    ttsProvider: 'local',
+    localEndpoint: ' http://127.0.0.1:9000/ ',
+    localRefAudio: ' AAAA ',
+    localRefText: ' 你好，世界 ',
+    localVoiceName: ' my-voice '
+  });
+  assert.equal(s.ttsProvider, 'local');
+  assert.equal(s.localEndpoint, 'http://127.0.0.1:9000');
+  assert.equal(s.localRefAudio, 'AAAA');
+  assert.equal(s.localRefText, '你好，世界');
+  assert.equal(s.localVoiceName, 'my-voice');
+  // 非法 endpoint 回退默认；默认值齐全
+  assert.equal(S.sanitizeSettings({ localEndpoint: 'https://example.com/x' }).localEndpoint, 'http://127.0.0.1:8377');
+  const empty = S.sanitizeSettings({});
+  assert.equal(empty.localEndpoint, 'http://127.0.0.1:8377');
+  assert.equal(empty.localRefAudio, '');
+  assert.equal(empty.localRefText, '');
+  assert.equal(empty.localVoiceName, 'my-voice');
+  // localRefAudio 超过 2,800,000 字符 → 置空；恰好上限 → 保留
+  assert.equal(S.sanitizeSettings({ localRefAudio: 'a'.repeat(2800001) }).localRefAudio, '');
+  assert.equal(S.sanitizeSettings({ localRefAudio: 'a'.repeat(2800000) }).localRefAudio.length, 2800000);
+});
+
 test('mergeSettings merges partials without losing existing fields', () => {
   const cur = S.sanitizeSettings({ apiKey: 'k1', baseRate: 1.1, voiceName: '婷婷', minimaxApiKey: 'mm' });
   const next = S.mergeSettings(cur, { baseRate: 1.25, ttsProvider: 'minimax' });

@@ -1,5 +1,5 @@
 /*
- * BYOK natural-TTS providers (MiniMax, 豆包/火山引擎, 智谱 GLM-TTS, Azure Speech).
+ * BYOK natural-TTS providers (MiniMax, 豆包/火山引擎, 智谱 GLM-TTS, Azure Speech, 本地语音克隆).
  * Classic script: attaches to globalThis.YTZH; also exports CommonJS for Node tests.
  *
  * Credentials are read from settings and only sent to the matching provider endpoint.
@@ -12,24 +12,32 @@
     ? root.YTZH
     : (typeof require === 'function' ? require('./constants.js') : {});
 
-  const PRIORITY = ['minimax', 'doubao', 'zhipu', 'azure'];
+  const PRIORITY = ['minimax', 'doubao', 'zhipu', 'azure', 'local'];
   const PROVIDERS = PRIORITY.concat(['browser']);
   const LABELS = {
-    auto: '自动（MiniMax → 豆包 → 智谱 → Azure）',
+    auto: '自动（MiniMax → 豆包 → 智谱 → Azure → 本地）',
     minimax: 'MiniMax',
     doubao: '豆包（火山引擎语音合成）',
     zhipu: '智谱 GLM-TTS',
     azure: 'Azure Speech',
+    local: '本地引擎（我的声音）',
     browser: '浏览器内置语音'
   };
   const DEFAULT_VOICES = {
     minimax: 'Chinese (Mandarin)_Sweet_Lady',
     doubao: 'zh_female_tianmeitaozi_mars_bigtts',
     zhipu: 'tongtong',
-    azure: 'zh-CN-XiaoxiaoNeural'
+    azure: 'zh-CN-XiaoxiaoNeural',
+    local: 'my-voice'
   };
   const DEFAULT_FIRST_AUDIO_TIMEOUT_MS = 3000;
   const VOICES_TIMEOUT_MS = 6000;
+  // 本地语音克隆引擎（v1 仅 macOS AS）：地址仅允许本机回环；参考音频时长 3–15 秒，
+  // base64 字符数上限 2,800,000（超出置空，防止存储无限膨胀）。
+  const LOCAL_ENDPOINT_PATTERN = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?\/?$/;
+  const LOCAL_REF_AUDIO_MAX_CHARS = 2800000;
+  const LOCAL_REF_AUDIO_MIN_SEC = 3;
+  const LOCAL_REF_AUDIO_MAX_SEC = 15;
 
   function v(name, displayName, group, extra) {
     return Object.assign({ name: name, displayName: displayName, group: group }, extra || {});
@@ -78,6 +86,10 @@
       v('zh-TW-YunJheNeural', '云哲', '中文（台湾）', { locale: 'zh-TW' }),
       v('zh-HK-HiuGaaiNeural', '晓佳', '粤语（香港）', { locale: 'zh-HK' }),
       v('zh-HK-WanLungNeural', '云龙', '粤语（香港）', { locale: 'zh-HK' })
+    ],
+    // 本地语音克隆：音色由用户录制的参考音频决定，注册面仅暴露唯一克隆音色。
+    local: [
+      v('my-voice', '我的声音（克隆）', '本地引擎', { default: true })
     ]
   };
 
@@ -92,6 +104,28 @@
   function sanitizeRegion(value) {
     const region = trimString(value).toLowerCase();
     return validAzureRegion(region) ? region : '';
+  }
+
+  function defaultLocalEndpoint() {
+    return (C.DEFAULT_SETTINGS && C.DEFAULT_SETTINGS.localEndpoint) || 'http://127.0.0.1:8377';
+  }
+
+  function sanitizeLocalEndpoint(value) {
+    const endpoint = trimString(value);
+    return LOCAL_ENDPOINT_PATTERN.test(endpoint) ? endpoint.replace(/\/$/, '') : defaultLocalEndpoint();
+  }
+
+  // 校验本地克隆参考音频：时长 3–15 秒、base64 字符数 ≤ 2,800,000；返回 { ok, message }。
+  function validateLocalRefAudio(durationSec, base64Chars) {
+    const duration = Number(durationSec);
+    if (!Number.isFinite(duration) || duration < LOCAL_REF_AUDIO_MIN_SEC || duration > LOCAL_REF_AUDIO_MAX_SEC) {
+      return { ok: false, message: '参考音频时长需在 3 到 15 秒之间' };
+    }
+    const chars = Number(base64Chars);
+    if (!Number.isFinite(chars) || chars < 0 || chars > LOCAL_REF_AUDIO_MAX_CHARS) {
+      return { ok: false, message: '参考音频过大（base64 需不超过 2,800,000 字符），请重新录制更短的音频' };
+    }
+    return { ok: true, message: '' };
   }
 
   function clampRate(rate) {
@@ -110,7 +144,8 @@
       'minimaxApiKey', 'minimaxGroupId', 'minimaxVoiceName',
       'doubaoAppId', 'doubaoAccessToken', 'doubaoCluster', 'doubaoVoiceName',
       'zhipuApiKey', 'zhipuVoiceName',
-      'azureSpeechKey', 'azureRegion', 'azureVoiceName'
+      'azureSpeechKey', 'azureRegion', 'azureVoiceName',
+      'localEndpoint', 'localRefAudio', 'localRefText', 'localVoiceName'
     ].forEach(function (key) {
       if (typeof defaults[key] === 'string' || typeof src[key] === 'string') {
         out[key] = trimString(src[key] !== undefined ? src[key] : defaults[key]);
@@ -118,11 +153,14 @@
     });
     out.ttsProvider = (out.ttsProvider === 'auto' || PROVIDERS.indexOf(out.ttsProvider) >= 0) ? out.ttsProvider : 'auto';
     out.azureRegion = sanitizeRegion(out.azureRegion);
+    out.localEndpoint = sanitizeLocalEndpoint(out.localEndpoint);
+    if (out.localRefAudio.length > LOCAL_REF_AUDIO_MAX_CHARS) out.localRefAudio = '';
     if (!out.doubaoCluster) out.doubaoCluster = 'volcano_tts';
     if (!out.minimaxVoiceName) out.minimaxVoiceName = DEFAULT_VOICES.minimax;
     if (!out.doubaoVoiceName) out.doubaoVoiceName = DEFAULT_VOICES.doubao;
     if (!out.zhipuVoiceName) out.zhipuVoiceName = DEFAULT_VOICES.zhipu;
     if (!out.azureVoiceName) out.azureVoiceName = DEFAULT_VOICES.azure;
+    if (!out.localVoiceName) out.localVoiceName = DEFAULT_VOICES.local;
     if (!(Number(out.baseRate) > 0)) out.baseRate = 1;
     return out;
   }
@@ -154,6 +192,17 @@
       const region = trimString(s.azureRegion).toLowerCase();
       if (!region) return { ok: false, code: 'missing_credentials', message: '请填写 Azure Region（例如 eastasia）' };
       if (!validAzureRegion(region)) return { ok: false, code: 'invalid_config', message: 'Azure Region 只能包含小写字母和数字，例如 eastasia' };
+      return { ok: true };
+    }
+    if (provider === 'local') {
+      if (!trimString(s.localRefAudio) || !trimString(s.localRefText)) {
+        return { ok: false, code: 'missing_credentials', message: '请先录制参考音频并填写参考文本' };
+      }
+      // 空地址按默认回环地址处理（与 doubaoCluster 空值回退一致）。
+      const endpoint = trimString(s.localEndpoint) || defaultLocalEndpoint();
+      if (!LOCAL_ENDPOINT_PATTERN.test(endpoint)) {
+        return { ok: false, code: 'invalid_config', message: '本地引擎地址仅支持 http(s)://127.0.0.1 或 localhost' };
+      }
       return { ok: true };
     }
     return { ok: false, code: 'unknown_provider', message: '未知的语音服务：' + provider };
@@ -575,7 +624,7 @@
     if (!validation.ok) {
       return { ok: true, provider: provider, voices: staticVoices, source: 'fallback', error: validation.message };
     }
-    if (provider === 'doubao' || provider === 'zhipu') {
+    if (provider === 'doubao' || provider === 'zhipu' || provider === 'local') {
       return { ok: true, provider: provider, voices: staticVoices, source: 'static', fetchedAt: Date.now() };
     }
     if (!fetchFn) {
@@ -1142,6 +1191,7 @@
     TTS_DEFAULT_VOICES: DEFAULT_VOICES,
     TTS_FIRST_AUDIO_TIMEOUT_MS: DEFAULT_FIRST_AUDIO_TIMEOUT_MS,
     validateProviderCredentials: validateProviderCredentials,
+    validateLocalRefAudio: validateLocalRefAudio,
     isProviderConfigured: isProviderConfigured,
     isTtsProviderConfigured: isProviderConfigured,
     configuredProviders: configuredProviders,
