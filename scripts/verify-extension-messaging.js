@@ -151,7 +151,7 @@ async function main() {
     await sw.send('Runtime.enable');
 
     // Intercept GLM calls made by the service worker and return controlled responses.
-    // Also intercept the Edge TTS voices list so the M2 checks stay hermetic (no real network).
+    // Also intercept the legacy Azure/Edge voices endpoints so the M2 checks stay hermetic (no real network).
     let mockMode = 'success';
     let reqCount = 0;
     const seenAuth = [];
@@ -225,7 +225,7 @@ async function main() {
     await sleep(500);
 
     const manifestVersion = await popup.evalJs('chrome.runtime.getManifest().version');
-    if (manifestVersion !== '0.2.0') throw new Error('manifest 版本应为 0.2.0，实际 ' + manifestVersion);
+    if (manifestVersion !== '0.3.0') throw new Error('manifest 版本应为 0.3.0，实际 ' + manifestVersion);
 
     const ping = await popup.evalJs(`new Promise(function (resolve) {
       chrome.runtime.sendMessage({ type: 'PING_BACKGROUND' }, function (resp) {
@@ -318,8 +318,8 @@ async function main() {
     await runTestKeyCase('TEST_API_KEY missing key', ['Key 测试失败', '未填写 GLM API Key', 'code=auth']);
     if (reqCount !== beforeMissing) throw new Error('缺少 Key 时不应发起网络请求');
 
-    // ------------------------- M2: Azure Speech wiring -------------------------
-    // The popup's Edge voice list goes popup -> service worker -> offscreen -> voices
+    // ------------------------- M2: multi-provider TTS wiring -------------------------
+    // The popup's Azure voice list goes popup -> service worker -> offscreen -> voices
     // endpoint, exercising the real offscreen document lifecycle and message routing.
     // The offscreen document is its own CDP target (not interceptable via the SW session),
     // so this accepts both outcomes: live fetch (network available) or the embedded
@@ -332,13 +332,13 @@ async function main() {
     if (!/已加载 \d+ 个中文音色/.test(edgeSelectText)) {
       throw new Error('Azure 音色提示异常：' + edgeSelectText);
     }
-    const providerChecked = await popup.evalJs(`document.getElementById('provider-azure').checked`);
-    if (!providerChecked) throw new Error('默认音源应为 Azure Speech');
+    const providerChecked = await popup.evalJs(`document.getElementById('provider-auto').checked`);
+    if (!providerChecked) throw new Error('默认音源应为自动（按凭据优先级解析）');
     console.log('[PASS] M2 Azure voice list loaded via offscreen -> ' + edgeSelectText);
 
-    // Preview through the popup with the browser provider (hermetic: no WSS involved).
+    // Preview through the popup with the browser provider (hermetic: no network involved).
     const previewResp = await popup.evalJs(`new Promise(function (resolve) {
-      chrome.runtime.sendMessage({ type: 'TTS_PREVIEW', voiceName: 'zh-CN-XiaoxiaoNeural' }, function (resp) {
+      chrome.runtime.sendMessage({ type: 'TTS_PREVIEW', provider: 'browser', voiceName: '' }, function (resp) {
         resolve(resp || null);
       });
     })`);
@@ -347,7 +347,7 @@ async function main() {
     }
     console.log('[PASS] M2 TTS_PREVIEW round-trip (popup -> SW -> offscreen)');
 
-    // Provider state reflects a manual switch to browser and back to Azure.
+    // Provider state reflects manual switches and remembers the selected provider.
     const switchToBrowser = await popup.evalJs(`(function () {
       const el = document.getElementById('provider-browser');
       el.checked = true;
@@ -359,7 +359,7 @@ async function main() {
       const s = await popup.evalJs(`new Promise(function (resolve) {
         chrome.runtime.sendMessage({ type: 'TTS_PROVIDER_STATE' }, function (resp) { resolve(resp || null); });
       })`);
-      return s && s.ok && s.preferred === 'browser';
+      return s && s.ok && s.preferred === 'browser' && s.selection === 'browser';
     }, 3000, 'provider switch to browser');
     const stateBrowser = await popup.evalJs(`(function () {
       const el = document.getElementById('provider-azure');
@@ -372,8 +372,9 @@ async function main() {
       const s = await popup.evalJs(`new Promise(function (resolve) {
         chrome.runtime.sendMessage({ type: 'TTS_PROVIDER_STATE' }, function (resp) { resolve(resp || null); });
       })`);
-      return s && s.ok && s.preferred === 'azure';
-    }, 3000, 'provider switch back to Azure');
+      // Azure selected manually without credentials resolves to browser built-in fallback.
+      return s && s.ok && s.selection === 'azure' && s.preferred === 'browser';
+    }, 3000, 'provider switch remembers azure selection');
     console.log('[PASS] M2 provider switch persists and reports via TTS_PROVIDER_STATE');
 
     const swExceptions = sw.events.filter((e) => e.method === 'Runtime.exceptionThrown');

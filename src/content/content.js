@@ -593,7 +593,7 @@
       }
     });
     // M2 预合成：当前句开播后，把下一句就绪的译文按调度器将采用的语速发给 offscreen
-    // 预先合成（仅 Azure Speech 生效；seek/cancel/切换音源时 offscreen 会丢弃过期预合成）。
+    // 预先合成（自然语音音源生效；seek/cancel/切换音源时 offscreen 会丢弃过期预合成）。
     sendNextSentencePrefetch(unit);
   }
 
@@ -615,7 +615,7 @@
       type: M.TTS_PREFETCH,
       text: next.translation,
       rate: rate,
-      voiceName: settings.azureVoiceName || ''
+      voiceName: settings.voiceName || ''
     }).then(function () {});
   }
 
@@ -1449,6 +1449,7 @@
       return false;
     }
     if (type === M.RETRY) {
+      bgSend({ type: M.TTS_RESET_DEGRADED }).then(function () {});
       retryPipeline();
       sendResponse({ ok: true });
       return false;

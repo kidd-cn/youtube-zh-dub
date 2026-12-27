@@ -7,6 +7,8 @@
   const C = root.YTZH || (typeof require === 'function' ? require('./constants.js') : {});
   const U = root.YTZH && root.YTZH.clamp ? root.YTZH : (typeof require === 'function' ? require('./util.js') : {});
 
+  const PROVIDER_VALUES = ['auto', 'minimax', 'doubao', 'zhipu', 'azure', 'browser'];
+
   function sanitizeSettings(input, base) {
     const defaults = Object.assign({}, C.DEFAULT_SETTINGS, base || {});
     const src = input && typeof input === 'object' ? input : {};
@@ -16,16 +18,38 @@
     }
     if (typeof src.enabledPreference === 'boolean') out.enabledPreference = src.enabledPreference;
     if (typeof src.voiceName === 'string') out.voiceName = src.voiceName.trim();
-    if (src.ttsProvider === 'azure' || src.ttsProvider === 'browser') out.ttsProvider = src.ttsProvider;
-    if (typeof src.azureSpeechKey === 'string') out.azureSpeechKey = src.azureSpeechKey.trim();
+    if (PROVIDER_VALUES.indexOf(src.ttsProvider) >= 0) out.ttsProvider = src.ttsProvider;
+    [
+      'minimaxApiKey', 'minimaxGroupId', 'minimaxVoiceName',
+      'doubaoAppId', 'doubaoAccessToken', 'doubaoVoiceName',
+      'zhipuApiKey', 'zhipuVoiceName',
+      'azureSpeechKey', 'azureVoiceName'
+    ].forEach(function (key) {
+      if (typeof src[key] === 'string') out[key] = src[key].trim();
+    });
+    if (typeof src.doubaoCluster === 'string') {
+      const cluster = src.doubaoCluster.trim();
+      out.doubaoCluster = cluster || (C.DEFAULT_SETTINGS && C.DEFAULT_SETTINGS.doubaoCluster) || 'volcano_tts';
+    }
     if (typeof src.azureRegion === 'string') out.azureRegion = sanitizeAzureRegion(src.azureRegion);
-    if (typeof src.azureVoiceName === 'string') out.azureVoiceName = src.azureVoiceName.trim();
     if (src.baseRate != null && Number.isFinite(Number(src.baseRate))) {
       out.baseRate = U.clamp ? U.clamp(Number(src.baseRate), C.MIN_RATE, C.MAX_RATE)
         : Math.max(C.MIN_RATE, Math.min(C.MAX_RATE, Number(src.baseRate)));
     }
     if (typeof src.asrFallbackEnabled === 'boolean') out.asrFallbackEnabled = src.asrFallbackEnabled;
     return out;
+  }
+
+  // Old v1.2 stored ttsProvider:'azure' as the default even when the user never chose a
+  // provider. Treat that legacy shape as 'auto' so the new priority order can apply; Azure
+  // remains selected automatically whenever its credentials are present.
+  function migrateSettings(raw) {
+    if (!raw || typeof raw !== 'object') return raw;
+    const next = Object.assign({}, raw);
+    const hasNewProviderShape = ['minimaxApiKey', 'minimaxGroupId', 'doubaoAppId', 'doubaoAccessToken', 'zhipuApiKey']
+      .some(function (key) { return Object.prototype.hasOwnProperty.call(raw, key); });
+    if (!hasNewProviderShape && raw.ttsProvider === 'azure') next.ttsProvider = 'auto';
+    return next;
   }
 
   // Azure regions are DNS labels, never URLs. Reject rather than attempting to repair unsafe input.
@@ -53,7 +77,7 @@
         if (err) reject(new Error(err.message)); else resolve(items || {});
       });
     });
-    return sanitizeSettings(result[C.STORAGE_KEY] || {});
+    return sanitizeSettings(migrateSettings(result[C.STORAGE_KEY] || {}));
   }
 
   async function saveSettings(partial) {
@@ -79,8 +103,8 @@
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.onChanged) return function () {};
     const wrapped = function (changes, areaName) {
       if (areaName !== 'local' || !changes[C.STORAGE_KEY]) return;
-      const next = sanitizeSettings(changes[C.STORAGE_KEY].newValue || {});
-      const prev = sanitizeSettings(changes[C.STORAGE_KEY].oldValue || {});
+      const next = sanitizeSettings(migrateSettings(changes[C.STORAGE_KEY].newValue || {}));
+      const prev = sanitizeSettings(migrateSettings(changes[C.STORAGE_KEY].oldValue || {}));
       try { listener(next, prev); } catch (e) { console.error('[YTZH] settings listener error', e); }
     };
     chrome.storage.onChanged.addListener(wrapped);
@@ -89,6 +113,7 @@
 
   const api = {
     sanitizeSettings: sanitizeSettings,
+    migrateSettings: migrateSettings,
     sanitizeAzureRegion: sanitizeAzureRegion,
     mergeSettings: mergeSettings,
     getSettings: getSettings,

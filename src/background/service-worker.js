@@ -459,6 +459,19 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     });
   }
 
+  if (type === M.TTS_GET_PROVIDER_VOICES) {
+    return respondAsync(sendResponse, async function () {
+      const res = await sendToOffscreen({
+        type: M.OFFSCREEN_GET_PROVIDER_VOICES,
+        provider: message.provider,
+        timeoutMs: message.timeoutMs
+      });
+      return res || { ok: false, provider: message.provider, voices: [], source: 'static', error: '空响应' };
+    }, function (err) {
+      return { ok: false, provider: message.provider, voices: [], source: 'static', error: serializeError(err) };
+    });
+  }
+
   if (type === M.TTS_GET_AZURE_VOICES) {
     return respondAsync(sendResponse, async function () {
       const res = await sendToOffscreen({
@@ -492,9 +505,19 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         return sendToOffscreen({
           type: M.OFFSCREEN_TTS_PREVIEW,
           tabId: senderTabId,
+          provider: message.provider || '',
           text: message.text || '',
           voiceName: message.voiceName || ''
         });
+      });
+      return res || { ok: true };
+    });
+  }
+
+  if (type === M.TTS_RESET_DEGRADED) {
+    return respondAsync(sendResponse, async function () {
+      const res = await enqueueOffscreenCommand(function () {
+        return sendToOffscreen({ type: M.OFFSCREEN_TTS_RESET_DEGRADED });
       });
       return res || { ok: true };
     });
@@ -564,6 +587,9 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         ok: true,
         settings: {
           ttsProvider: settings.ttsProvider,
+          minimaxApiKey: settings.minimaxApiKey, minimaxGroupId: settings.minimaxGroupId, minimaxVoiceName: settings.minimaxVoiceName,
+          doubaoAppId: settings.doubaoAppId, doubaoAccessToken: settings.doubaoAccessToken, doubaoCluster: settings.doubaoCluster, doubaoVoiceName: settings.doubaoVoiceName,
+          zhipuApiKey: settings.zhipuApiKey, zhipuVoiceName: settings.zhipuVoiceName,
           azureSpeechKey: settings.azureSpeechKey,
           azureRegion: settings.azureRegion,
           azureVoiceName: settings.azureVoiceName,
@@ -612,6 +638,9 @@ chrome.storage.onChanged.addListener(function (changes, areaName) {
       type: M.OFFSCREEN_APPLY_TTS_SETTINGS,
       settings: {
         ttsProvider: settings.ttsProvider,
+        minimaxApiKey: settings.minimaxApiKey, minimaxGroupId: settings.minimaxGroupId, minimaxVoiceName: settings.minimaxVoiceName,
+        doubaoAppId: settings.doubaoAppId, doubaoAccessToken: settings.doubaoAccessToken, doubaoCluster: settings.doubaoCluster, doubaoVoiceName: settings.doubaoVoiceName,
+        zhipuApiKey: settings.zhipuApiKey, zhipuVoiceName: settings.zhipuVoiceName,
         azureSpeechKey: settings.azureSpeechKey,
         azureRegion: settings.azureRegion,
         azureVoiceName: settings.azureVoiceName,

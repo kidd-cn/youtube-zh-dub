@@ -54,7 +54,10 @@
       voiceName: '',
       baseRate: 1.0,
       asrFallbackEnabled: true,
-      ttsProvider: 'azure',                  // 'azure' (configured default) | 'browser'
+      ttsProvider: 'auto',                   // auto priority or a manual provider
+      minimaxApiKey: '', minimaxGroupId: '', minimaxVoiceName: 'Chinese (Mandarin)_Sweet_Lady',
+      doubaoAppId: '', doubaoAccessToken: '', doubaoCluster: 'volcano_tts', doubaoVoiceName: 'zh_female_tianmeitaozi_mars_bigtts',
+      zhipuApiKey: '', zhipuVoiceName: 'tongtong',
       azureSpeechKey: '',
       azureRegion: '',
       azureVoiceName: 'zh-CN-XiaoxiaoNeural' // 默认音色：晓晓（PRD §4.2）
@@ -157,12 +160,16 @@
       // M2 Azure Speech TTS
       TTS_PREFETCH: 'TTS_PREFETCH',
       TTS_GET_AZURE_VOICES: 'TTS_GET_AZURE_VOICES',
+      TTS_GET_PROVIDER_VOICES: 'TTS_GET_PROVIDER_VOICES',
       TTS_PROVIDER_STATE: 'TTS_PROVIDER_STATE',
       TTS_PREVIEW: 'TTS_PREVIEW',
+      TTS_RESET_DEGRADED: 'TTS_RESET_DEGRADED',
       OFFSCREEN_TTS_PREFETCH: 'OFFSCREEN_TTS_PREFETCH',
       OFFSCREEN_GET_AZURE_VOICES: 'OFFSCREEN_GET_AZURE_VOICES',
+      OFFSCREEN_GET_PROVIDER_VOICES: 'OFFSCREEN_GET_PROVIDER_VOICES',
       OFFSCREEN_GET_PROVIDER_STATE: 'OFFSCREEN_GET_PROVIDER_STATE',
       OFFSCREEN_TTS_PREVIEW: 'OFFSCREEN_TTS_PREVIEW',
+      OFFSCREEN_TTS_RESET_DEGRADED: 'OFFSCREEN_TTS_RESET_DEGRADED',
       // offscreen documents have no chrome.storage: the service worker pushes TTS settings
       // (provider / voices) on change, and answers the offscreen's boot-time query.
       OFFSCREEN_APPLY_TTS_SETTINGS: 'OFFSCREEN_APPLY_TTS_SETTINGS',

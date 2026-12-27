@@ -10,8 +10,41 @@
   let tabId = null;
   let tabUrl = '';
   let lastState = null;
+  let lastProviderState = null;
   let pollTimer = null;
   let backgroundInfo = null;
+
+  const NATURAL_PROVIDERS = ['minimax', 'doubao', 'zhipu', 'azure'];
+  const PROVIDER_LABELS = {
+    auto: '自动',
+    minimax: 'MiniMax',
+    doubao: '豆包',
+    zhipu: '智谱 TTS',
+    azure: 'Azure Speech',
+    browser: '浏览器内置'
+  };
+  const VOICE_FIELDS = {
+    minimax: {
+      provider: 'minimax', select: 'select-minimax-voice', previewBtn: 'btn-preview-minimax',
+      hint: 'minimax-voice-hint', setting: 'minimaxVoiceName', defaultVoice: 'Chinese (Mandarin)_Sweet_Lady'
+    },
+    doubao: {
+      provider: 'doubao', select: 'select-doubao-voice', previewBtn: 'btn-preview-doubao',
+      hint: 'doubao-voice-hint', setting: 'doubaoVoiceName', defaultVoice: 'zh_female_tianmeitaozi_mars_bigtts'
+    },
+    zhipu: {
+      provider: 'zhipu', select: 'select-zhipu-voice', previewBtn: 'btn-preview-zhipu',
+      hint: 'zhipu-voice-hint', setting: 'zhipuVoiceName', defaultVoice: 'tongtong'
+    },
+    azure: {
+      provider: 'azure', select: 'select-azure-voice', previewBtn: 'btn-preview-voice',
+      hint: 'azure-voice-hint', setting: 'azureVoiceName', defaultVoice: 'zh-CN-XiaoxiaoNeural'
+    }
+  };
+
+  function providerLabel(id) {
+    return PROVIDER_LABELS[id] || id || '';
+  }
 
   function isYoutubeWatch(url) {
     try {
@@ -142,19 +175,73 @@
     el.textContent = text;
   }
 
+  function configuredProviderIds() {
+    if (!Y.configuredProviders) return [];
+    try { return Y.configuredProviders(settings); } catch (e) { return []; }
+  }
+
+  function renderProviderConfigStatus() {
+    const configured = configuredProviderIds();
+    const statusIds = {
+      minimax: 'minimax-config-status',
+      doubao: 'doubao-config-status',
+      zhipu: 'zhipu-config-status',
+      azure: 'azure-config-status'
+    };
+    NATURAL_PROVIDERS.forEach(function (p) {
+      const el = $(statusIds[p]);
+      if (!el) return;
+      const ok = configured.indexOf(p) >= 0;
+      el.textContent = ok ? '已配置' : '未配置';
+      el.style.color = ok ? 'var(--ok)' : 'var(--muted)';
+    });
+    const hint = $('provider-config-hint');
+    if (!hint) return;
+    const selection = settings.ttsProvider || 'auto';
+    let text = '';
+    let warn = false;
+    let ok = configured.length > 0;
+    if (!configured.length) {
+      warn = true;
+      text = '尚未配置任何自然语音服务，当前使用浏览器内置语音。请在下方至少填写一个服务的凭据。';
+    } else {
+      text = '已配置：' + configured.map(providerLabel).join(' / ') + ' · 解析音源：' + providerLabel(Y.selectTtsProvider ? Y.selectTtsProvider(settings) : 'browser');
+    }
+    if (selection !== 'auto' && selection !== 'browser') {
+      const v = Y.validateProviderCredentials ? Y.validateProviderCredentials(selection, settings) : { ok: true };
+      if (!v.ok) {
+        warn = true;
+        ok = false;
+        text = '已手动选择 ' + providerLabel(selection) + '，但凭据不完整：' + (v.message || '请填写凭据') + '；当前将回退浏览器内置语音。';
+      } else if (configured.length) {
+        text = '已手动选择 ' + providerLabel(selection) + ' · 已配置：' + configured.map(providerLabel).join(' / ');
+      }
+    }
+    hint.className = 'provider-config-hint ' + (warn ? 'warn' : 'ok');
+    hint.textContent = text;
+    void ok;
+  }
+
   function renderSettings() {
     $('input-apikey').value = settings.apiKey || '';
     $('toggle-asr').checked = settings.asrFallbackEnabled !== false;
     const rate = Number(settings.baseRate) || 1;
     $('range-rate').value = String(rate);
     $('rate-value').textContent = rate.toFixed(2) + 'x';
-    const provider = settings.ttsProvider === 'browser' ? 'browser' : 'azure';
-    $('provider-azure').checked = provider === 'azure';
-    $('provider-browser').checked = provider === 'browser';
-    $('azure-voice-field').hidden = provider !== 'azure';
-    $('browser-voice-field').hidden = provider === 'azure';
+    const provider = settings.ttsProvider || 'auto';
+    ['auto', 'minimax', 'doubao', 'zhipu', 'azure', 'browser'].forEach(function (p) {
+      const el = $('provider-' + p);
+      if (el) el.checked = provider === p;
+    });
     $('input-azure-key').value = settings.azureSpeechKey || '';
     $('input-azure-region').value = settings.azureRegion || '';
+    $('input-minimax-key').value = settings.minimaxApiKey || '';
+    $('input-minimax-group').value = settings.minimaxGroupId || '';
+    $('input-doubao-appid').value = settings.doubaoAppId || '';
+    $('input-doubao-token').value = settings.doubaoAccessToken || '';
+    $('input-doubao-cluster').value = settings.doubaoCluster || 'volcano_tts';
+    $('input-zhipu-key').value = settings.zhipuApiKey || '';
+    renderProviderConfigStatus();
     renderApiKeyStatus();
   }
 
@@ -240,7 +327,7 @@
       const grantBtn = $('btn-asr-grant');
       if (!grantBtn.disabled) grantBtn.textContent = '启用 ASR 备用';
     }
-    $('card-actions').hidden = s.status !== 'error';
+    updateCardActions();
 
     const total = $('toggle-total');
     if (document.activeElement !== total) total.checked = !!s.totalEnabled;
@@ -289,8 +376,18 @@
     }
   }
 
+  function updateCardActions() {
+    const actions = $('card-actions');
+    if (!actions) return;
+    const hasVideo = !!lastState;
+    const err = !!(hasVideo && lastState.status === 'error');
+    const degraded = !!(hasVideo && lastProviderState && lastProviderState.degraded);
+    actions.hidden = !(err || degraded);
+  }
+
   function renderNotYoutube(text) {
     lastState = null;
+    lastProviderState = null;
     $('video-title').textContent = text || '请打开 youtube.com 普通视频页（/watch）';
     setStatus('未检测到视频', '');
     $('mode-pill').hidden = true;
@@ -300,6 +397,7 @@
     $('card-actions').hidden = true;
     $('provider-status').hidden = true;
     $('provider-status').textContent = '';
+    $('provider-inline').textContent = '';
     $('toggle-total').disabled = true;
     $('toggle-original').disabled = true;
     $('toggle-total').checked = false;
@@ -357,53 +455,49 @@
     }
   }
 
-  async function loadAzureVoices() {
-    const select = $('select-azure-voice');
-    const hint = $('azure-voice-hint');
+  async function loadProviderVoices(provider) {
+    const cfg = VOICE_FIELDS[provider];
+    if (!cfg) return;
+    const select = $(cfg.select);
+    const hint = $(cfg.hint);
+    if (!select) return;
     let voices = [];
     let source = '';
-    const resp = await sendBackground({ type: M.TTS_GET_AZURE_VOICES });
-    if (resp && resp.ok && Array.isArray(resp.voices) && resp.voices.length) {
+    let error = '';
+    const resp = await sendBackground({ type: M.TTS_GET_PROVIDER_VOICES, provider: provider });
+    if (resp && Array.isArray(resp.voices) && resp.voices.length) {
       voices = resp.voices;
       source = resp.source || '';
+      error = resp.error || '';
+    } else {
+      try {
+        voices = Y.getProviderStaticVoices ? Y.getProviderStaticVoices(provider) : [];
+      } catch (e) { voices = []; }
+      source = 'static';
+      if (resp && resp.error) error = String((resp.error && resp.error.message) || resp.error);
     }
     select.textContent = '';
-    const auto = document.createElement('option');
-    auto.value = '';
-    auto.textContent = '默认：晓晓（zh-CN-XiaoxiaoNeural）';
-    select.appendChild(auto);
-    if (voices.length) {
-      // Group by base locale (zh-CN / zh-TW / zh-HK) with the label from the offscreen parse.
-      const groups = new Map();
-      for (let i = 0; i < voices.length; i++) {
-        const v = voices[i];
-        const base = v.baseLocale || v.locale || 'zh';
-        if (!groups.has(base)) groups.set(base, { label: v.localeLabel || base, voices: [] });
-        groups.get(base).voices.push(v);
-      }
-      // Keep service ordering: zh-CN group (default voice first) then TW / HK.
-      for (const group of groups.values()) {
-        const optgroup = document.createElement('optgroup');
-        optgroup.label = group.label;
-        for (const v of group.voices) {
-          const opt = document.createElement('option');
-          opt.value = v.name;
-          const gender = v.genderLabel ? ' · ' + v.genderLabel : '';
-          const dialect = v.locale && v.baseLocale && v.locale !== v.baseLocale
-            ? '（' + (v.localeLabel || v.locale) + '）' : '';
-          opt.textContent = (v.displayName || v.name) + gender + dialect;
-          optgroup.appendChild(opt);
-        }
-        select.appendChild(optgroup);
-      }
-      const base = '已加载 ' + voices.length + ' 个中文音色';
-      if (source === 'live') hint.textContent = base + '（实时拉取自 Azure Speech）';
-      else if (source === 'storage') hint.textContent = base + '（来自本机缓存）';
-      else if (source === 'fallback') hint.textContent = base + '（Azure 未配置或拉取失败，使用内置清单兜底）';
-    } else {
-      hint.textContent = '音色列表加载失败，将使用内置清单兜底；不影响播放（默认晓晓）。';
+    const groups = new Map();
+    for (let i = 0; i < voices.length; i++) {
+      const voice = voices[i];
+      const groupName = voice.group || providerLabel(provider);
+      if (!groups.has(groupName)) groups.set(groupName, []);
+      groups.get(groupName).push(voice);
     }
-    const saved = settings.azureVoiceName || '';
+    for (const entry of groups.entries()) {
+      const optgroup = document.createElement('optgroup');
+      optgroup.label = entry[0];
+      for (const voice of entry[1]) {
+        const opt = document.createElement('option');
+        opt.value = voice.name;
+        const gender = voice.gender ? ' · ' + voice.gender : '';
+        const def = voice.default ? '（默认）' : '';
+        opt.textContent = (voice.displayName || voice.name) + def + gender;
+        optgroup.appendChild(opt);
+      }
+      select.appendChild(optgroup);
+    }
+    const saved = String(settings[cfg.setting] || '').trim() || cfg.defaultVoice;
     if (saved && !voices.some(function (v) { return v.name === saved; })) {
       const opt = document.createElement('option');
       opt.value = saved;
@@ -411,40 +505,81 @@
       select.appendChild(opt);
     }
     select.value = saved || '';
+    if (hint) {
+      const base = '已加载 ' + voices.length + ' 个中文音色';
+      if (!voices.length) {
+        hint.textContent = '音色列表加载失败；将使用默认音色。';
+      } else if (source === 'live') {
+        hint.textContent = base + '（实时拉取）';
+      } else if (source === 'fallback') {
+        const detail = error ? '：' + error : '';
+        hint.textContent = base + '（未配置或拉取失败，使用内置官方清单兜底' + detail + '）';
+      } else {
+        hint.textContent = base + '（内置官方中文音色清单）';
+      }
+    }
   }
 
   function renderProviderState(state) {
     const statusEl = $('provider-status');
     const inlineEl = $('provider-inline');
     if (!state || !state.ok) {
+      lastProviderState = null;
       inlineEl.textContent = '';
+      updateCardActions();
       return;
     }
-    const isAzure = state.currentProvider === 'azure' || (!state.currentProvider && state.used === 'azure');
+    lastProviderState = state;
+    const preferred = state.preferred || 'browser';
+    const current = state.currentProvider || null;
+    const selection = state.selection || state.ttsProvider || 'auto';
     let text;
-    if (state.currentProvider === 'browser' && state.azureDown) {
-      text = '音源：浏览器内置（Azure 不可用：' + (state.lastFallbackReason || '未配置或失败') + '，可重试当前视频或切回 Azure）';
-    } else if (state.currentProvider === 'browser' && state.preferred === 'browser') {
-      text = '音源：浏览器内置（手动选择）';
-    } else if (state.currentProvider === 'azure') {
-      text = '音源：Azure Speech' + (state.azureVoiceName ? ' · ' + state.azureVoiceName : '');
+    let warn = false;
+    if (state.degraded) {
+      warn = true;
+      const failed = state.degradedProvider || (preferred !== 'browser' ? preferred : selection);
+      text = '音源：浏览器内置（' + providerLabel(failed) + ' 已降级：' + (state.lastFallbackReason || '服务不可用') +
+        '；点击“重试当前视频”或切换音源后重试）';
+    } else if (current === 'browser' && preferred !== 'browser') {
+      warn = true;
+      text = '音源：浏览器内置（' + providerLabel(preferred) + ' 暂不可用，等待回退）';
+    } else if (current && current !== 'browser') {
+      text = '音源：' + providerLabel(current) + (state.voiceName ? ' · ' + state.voiceName : '');
+    } else if (current === 'browser' || preferred === 'browser') {
+      if (selection === 'browser') {
+        text = '音源：浏览器内置（手动选择）';
+      } else if (selection !== 'auto' && selection !== 'browser') {
+        const v = Y.validateProviderCredentials ? Y.validateProviderCredentials(selection, settings) : { ok: true };
+        text = '音源：浏览器内置（' + providerLabel(selection) + ' 未配置完整' + (v.ok ? '' : '：' + v.message) + '）';
+      } else {
+        const configured = Array.isArray(state.configured) ? state.configured : configuredProviderIds();
+        text = configured.length
+          ? '音源：浏览器内置（待播放）'
+          : '音源：浏览器内置（尚未配置自然语音服务）';
+      }
+    } else if (preferred !== 'browser') {
+      text = '音源：' + providerLabel(preferred) + '（待播放' + (state.voiceName ? ' · ' + state.voiceName : '') + '）';
     } else {
-      text = '音源：' + (state.preferred === 'azure' ? 'Azure Speech（待播放）' : '浏览器内置（待播放）');
+      text = '音源：浏览器内置';
     }
-    if (lastState && (lastState.totalEnabled || lastState.status === 'active' || lastState.status === 'loading')) {
+    const visible = !!(state.degraded || current || state.used || state.active ||
+      (lastState && (lastState.totalEnabled || lastState.status === 'active' || lastState.status === 'loading')));
+    if (visible) {
       statusEl.hidden = false;
       statusEl.textContent = text;
-      statusEl.classList.toggle('warn', !!(state.currentProvider === 'browser' && state.preferred === 'azure'));
+      statusEl.classList.toggle('warn', warn);
     } else {
       statusEl.hidden = true;
       statusEl.textContent = '';
     }
-    inlineEl.textContent = state.used ? (state.used === 'azure' ? '当前：Azure' : '当前：内置') : '';
-    if (isAzure && state.azureDown) inlineEl.textContent = 'Azure 不可用';
+    if (state.used) inlineEl.textContent = '当前：' + providerLabel(state.used);
+    else if (state.degraded) inlineEl.textContent = '已降级为内置';
+    else if (preferred !== 'browser') inlineEl.textContent = '目标：' + providerLabel(preferred);
+    else inlineEl.textContent = '';
+    updateCardActions();
   }
 
   async function pollProviderState() {
-    if (!lastState || (!lastState.totalEnabled && lastState.status === 'idle')) return;
     const resp = await sendBackground({ type: M.TTS_PROVIDER_STATE });
     if (resp) renderProviderState(resp);
   }
@@ -506,7 +641,12 @@
     });
 
     $('btn-retry').addEventListener('click', async function () {
+      await sendBackground({ type: M.TTS_RESET_DEGRADED });
       await sendTab({ type: M.RETRY });
+      if (lastProviderState) {
+        lastProviderState = Object.assign({}, lastProviderState, { degraded: false, lastFallbackReason: '' });
+        renderProviderState(lastProviderState);
+      }
       $('btn-retry').textContent = '已请求重试…';
       setTimeout(function () { $('btn-retry').textContent = '重试当前视频'; }, 1200);
       pollState();
@@ -528,6 +668,8 @@
         settings = verified;
         settingsLoadError = '';
         renderApiKeyStatus();
+        renderProviderConfigStatus();
+        loadProviderVoices('zhipu');
         const info = apiKeyInfo(val);
         showNote($('key-note'), val ? '已保存并校验：' + info.masked : '已清空 Key', !val);
         await sendTab({ type: M.SETTINGS_CHANGED });
@@ -588,57 +730,134 @@
       await sendTab({ type: M.SETTINGS_CHANGED });
     });
 
-    async function saveAzureSettings() {
-      const region = Y.sanitizeAzureRegion ? Y.sanitizeAzureRegion($('input-azure-region').value) : $('input-azure-region').value.trim();
-      if ($('input-azure-region').value.trim() && !region) {
-        showNote($('provider-note'), 'Azure 区域只能包含小写字母和数字，例如 eastasia', true);
-        return;
+    async function saveProviderCredentials(provider) {
+      if (provider === 'azure') {
+        const rawRegion = $('input-azure-region').value.trim();
+        const region = Y.sanitizeAzureRegion ? Y.sanitizeAzureRegion(rawRegion) : rawRegion.toLowerCase();
+        if (rawRegion && !region) {
+          showNote($('provider-note'), 'Azure 区域只能包含小写字母和数字，例如 eastasia', true);
+          return;
+        }
+        settings = await saveSettings({
+          azureSpeechKey: $('input-azure-key').value.trim(),
+          azureRegion: region
+        });
+      } else if (provider === 'minimax') {
+        settings = await saveSettings({
+          minimaxApiKey: $('input-minimax-key').value.trim(),
+          minimaxGroupId: $('input-minimax-group').value.trim()
+        });
+      } else if (provider === 'doubao') {
+        settings = await saveSettings({
+          doubaoAppId: $('input-doubao-appid').value.trim(),
+          doubaoAccessToken: $('input-doubao-token').value.trim(),
+          doubaoCluster: $('input-doubao-cluster').value.trim() || 'volcano_tts'
+        });
+      } else if (provider === 'zhipu') {
+        settings = await saveSettings({ zhipuApiKey: $('input-zhipu-key').value.trim() });
       }
-      settings = await saveSettings({ azureSpeechKey: $('input-azure-key').value.trim(), azureRegion: region });
       renderSettings();
-      loadAzureVoices();
+      loadProviderVoices(provider);
       await sendTab({ type: M.SETTINGS_CHANGED });
+      await pollProviderState();
     }
-    $('input-azure-key').addEventListener('change', saveAzureSettings);
-    $('input-azure-region').addEventListener('change', saveAzureSettings);
+
+    const CREDENTIAL_INPUTS = {
+      minimax: ['input-minimax-key', 'input-minimax-group'],
+      doubao: ['input-doubao-appid', 'input-doubao-token', 'input-doubao-cluster'],
+      zhipu: ['input-zhipu-key'],
+      azure: ['input-azure-key', 'input-azure-region']
+    };
+    Object.keys(CREDENTIAL_INPUTS).forEach(function (provider) {
+      CREDENTIAL_INPUTS[provider].forEach(function (id) {
+        const el = $(id);
+        if (!el) return;
+        el.addEventListener('change', function () { saveProviderCredentials(provider); });
+      });
+    });
 
     const providerRadios = document.querySelectorAll('input[name="tts-provider"]');
     providerRadios.forEach(function (radio) {
       radio.addEventListener('change', async function (e) {
         if (!e.target.checked) return;
-        const provider = e.target.value === 'browser' ? 'browser' : 'azure';
+        const provider = e.target.value;
         settings = await saveSettings({ ttsProvider: provider });
         renderSettings();
-        showNote($('provider-note'), provider === 'azure' ? '已切换到 Azure Speech 音源' : '已切换到浏览器内置音源', false);
-        setTimeout(function () { showNote($('provider-note'), '', false); }, 2500);
+        let note = '已切换到 ' + providerLabel(provider);
+        let isWarn = false;
+        if (NATURAL_PROVIDERS.indexOf(provider) >= 0) {
+          const v = Y.validateProviderCredentials ? Y.validateProviderCredentials(provider, settings) : { ok: true };
+          if (!v.ok) {
+            note += '（凭据未完整：' + (v.message || '请填写') + '；将回退浏览器内置）';
+            isWarn = true;
+          }
+        }
+        showNote($('provider-note'), note, isWarn);
+        setTimeout(function () { showNote($('provider-note'), '', false); }, 3000);
         await sendTab({ type: M.SETTINGS_CHANGED });
-        pollProviderState();
+        await pollProviderState();
       });
     });
 
-    $('select-azure-voice').addEventListener('change', async function (e) {
-      settings = await saveSettings({ azureVoiceName: e.target.value || '' });
-      await sendTab({ type: M.SETTINGS_CHANGED });
+    NATURAL_PROVIDERS.forEach(function (provider) {
+      const cfg = VOICE_FIELDS[provider];
+      const select = $(cfg.select);
+      if (select) {
+        select.addEventListener('change', async function (e) {
+          const partial = {};
+          partial[cfg.setting] = e.target.value || '';
+          settings = await saveSettings(partial);
+          await sendTab({ type: M.SETTINGS_CHANGED });
+          pollProviderState();
+        });
+      }
     });
 
-    $('btn-preview-voice').addEventListener('click', async function () {
-      const btn = $('btn-preview-voice');
-      const voiceName = $('select-azure-voice').value || '';
+    async function previewProvider(provider, btn, cfg) {
+      if (!btn) return;
+      const select = $(cfg.select);
+      const voiceName = (select && select.value) || cfg.defaultVoice || '';
+      if (provider !== 'browser') {
+        const v = Y.validateProviderCredentials ? Y.validateProviderCredentials(provider, settings) : { ok: true };
+        if (!v.ok) {
+          showNote($('provider-note'), '试听失败：' + (v.message || '请先填写并保存凭据'), true);
+          return;
+        }
+      }
+      const oldText = btn.textContent;
       btn.disabled = true;
       btn.textContent = '试听中…';
       try {
-        const resp = await sendBackground({ type: M.TTS_PREVIEW, text: '', voiceName: voiceName });
+        const resp = await sendBackground({
+          type: M.TTS_PREVIEW,
+          provider: provider,
+          voiceName: voiceName,
+          text: ''
+        });
         if (!resp || resp.ok === false) {
-          showNote($('provider-note'), '试听失败：' + ((resp && resp.error && resp.error.message) || '未知错误'), true);
+          const err = resp && resp.error;
+          const msg = (err && err.message) || (typeof err === 'string' ? err : '') || '未知错误';
+          showNote($('provider-note'), '试听失败：' + msg, true);
+        } else {
+          showNote($('provider-note'), '正在试听 ' + providerLabel(provider) + ' 音色…', false);
+          setTimeout(function () { showNote($('provider-note'), '', false); }, 2200);
         }
       } catch (e) {
         showNote($('provider-note'), '试听失败：' + String((e && e.message) || e), true);
       } finally {
-        setTimeout(function () {
-          btn.disabled = false;
-          btn.textContent = '试听';
-        }, 2600);
+        btn.disabled = false;
+        btn.textContent = oldText || '试听';
       }
+    }
+
+    NATURAL_PROVIDERS.forEach(function (provider) {
+      const cfg = VOICE_FIELDS[provider];
+      const btn = $(cfg.previewBtn);
+      if (btn) btn.addEventListener('click', function () { previewProvider(provider, btn, cfg); });
+    });
+    $('btn-preview-browser').addEventListener('click', function () {
+      const btn = $('btn-preview-browser');
+      previewProvider('browser', btn, { select: 'select-voice', defaultVoice: '' });
     });
 
     $('range-rate').addEventListener('input', function (e) {
@@ -721,9 +940,10 @@
     }
 
     loadVoices();
-    loadAzureVoices();
+    NATURAL_PROVIDERS.forEach(function (provider) { loadProviderVoices(provider); });
     refreshCacheStats();
     checkBackground();
+    pollProviderState();
   }
 
   document.addEventListener('DOMContentLoaded', init);

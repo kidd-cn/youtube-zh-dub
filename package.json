@@ -1,13 +1,14 @@
 {
   "name": "youtube-english-to-chinese-dub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "YouTube English speech to Chinese dubbing Chrome extension (Manifest V3, Azure Speech + BYOK GLM, pure frontend)",
+  "description": "YouTube English speech to Chinese dubbing Chrome extension (Manifest V3, BYOK MiniMax / Doubao / Zhipu GLM-TTS / Azure Speech natural TTS, pure frontend)",
   "scripts": {
     "test": "node --test tests/*.test.js",
     "verify:captions": "node scripts/verify-youtube-captions.js",
     "verify:tts": "node scripts/verify-chrome-tts.js",
     "verify:messaging": "node scripts/verify-extension-messaging.js",
-    "verify:azure-tts": "node scripts/verify-azure-tts.js"
+    "verify:azure-tts": "node scripts/verify-azure-tts.js",
+    "verify:tts-providers": "node scripts/verify-tts-providers.js"
   }
 }

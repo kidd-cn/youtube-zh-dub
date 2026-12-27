@@ -80,7 +80,7 @@
           <button type="button" class="btn btn-primary btn-small" id="btn-save-key">保存</button>
           <button type="button" class="btn btn-ghost btn-small" id="btn-test-key" title="调用一次 glm-4.7-flash 验证 Key 与网络">测试 Key</button>
         </div>
-        <div class="field-hint">仅保存在本机 <code>chrome.storage.local</code>，只发送至 <code>open.bigmodel.cn</code>。保存后会回读校验；当前页面会自动重新读取 Key，必要时刷新页面。</div>
+        <div class="field-hint">用于字幕翻译/ASR；智谱 TTS 留空时可复用此 Key。仅保存在本机 <code>chrome.storage.local</code>，只发送至 <code>open.bigmodel.cn</code>。</div>
         <div class="save-note" id="key-note" hidden></div>
         <div class="key-status" id="key-status" aria-live="polite"></div>
         <div class="key-status" id="bg-status" aria-live="polite">后台服务：检测中…</div>
@@ -92,33 +92,121 @@
           <span class="provider-inline" id="provider-inline"></span>
         </div>
         <div class="provider-row" role="radiogroup" aria-label="音源选择">
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-azure" value="azure"> <span>Azure Speech 自然音色（已配置时默认）</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-auto" value="auto"> <span>自动（按优先级选首个已配置：MiniMax → 豆包 → 智谱 → Azure）</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-minimax" value="minimax"> <span>MiniMax</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-doubao" value="doubao"> <span>豆包（火山引擎语音合成）</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-zhipu" value="zhipu"> <span>智谱 GLM-TTS</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-azure" value="azure"> <span>Azure Speech</span></label>
           <label class="radio"><input type="radio" name="tts-provider" id="provider-browser" value="browser"> <span>浏览器内置语音</span></label>
         </div>
-        <div class="field-hint" id="provider-hint">填入 Azure Speech 订阅 Key 和区域后使用官方自然音色；未配置、失败或首音频超过 3 秒会回退浏览器内置。</div>
+        <div class="field-hint" id="provider-hint">自动模式按优先级选择首个凭据完整的自然语音服务；失败或首音频超过 3 秒只回退浏览器内置，不会自动改用其他云服务。手动选择会记住。</div>
+        <div class="provider-config-hint" id="provider-config-hint"></div>
         <div class="save-note" id="provider-note" hidden></div>
       </div>
 
-      <div class="field">
-        <label class="field-label" for="input-azure-key">Azure Speech Subscription Key</label>
-        <div class="key-row"><input type="password" id="input-azure-key" class="input" placeholder="Azure Speech 订阅密钥" autocomplete="off"><input type="text" id="input-azure-region" class="input" placeholder="区域，如 eastasia" autocomplete="off"></div>
-        <div class="field-hint">仅保存于本机 chrome.storage.local；区域仅允许小写字母和数字。</div>
-      </div>
-      <div class="field" id="azure-voice-field">
+      <div class="field provider-block" id="minimax-field">
         <div class="field-label-row">
+          <label class="field-label" for="input-minimax-key">MiniMax</label>
+          <span class="provider-inline" id="minimax-config-status"></span>
+        </div>
+        <div class="cred-grid">
+          <label class="cred-field" for="input-minimax-key">
+            <span class="cred-label">API Key</span>
+            <input type="password" id="input-minimax-key" class="input" placeholder="MiniMax API Key" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="cred-field" for="input-minimax-group">
+            <span class="cred-label">Group ID</span>
+            <input type="text" id="input-minimax-group" class="input" placeholder="Group ID" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div class="field-hint">在 MiniMax 开放平台获取 <b>API Key</b> 与 <b>Group ID</b>；仅存本机，只发送至 <code>api.minimax.io</code>。</div>
+        <div class="field-label-row voice-row">
+          <label class="field-label" for="select-minimax-voice">MiniMax 音色</label>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-minimax">试听</button>
+        </div>
+        <select id="select-minimax-voice" class="input select"></select>
+        <div class="field-hint" id="minimax-voice-hint">优先拉取官方中文音色列表；失败时使用内置官方音色清单。</div>
+      </div>
+
+      <div class="field provider-block" id="doubao-field">
+        <div class="field-label-row">
+          <label class="field-label" for="input-doubao-appid">豆包（火山引擎语音合成）</label>
+          <span class="provider-inline" id="doubao-config-status"></span>
+        </div>
+        <div class="cred-grid">
+          <label class="cred-field" for="input-doubao-appid">
+            <span class="cred-label">AppID</span>
+            <input type="text" id="input-doubao-appid" class="input" placeholder="AppID" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="cred-field" for="input-doubao-token">
+            <span class="cred-label">Access Token</span>
+            <input type="password" id="input-doubao-token" class="input" placeholder="Access Token" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <label class="cred-field cred-field-full" for="input-doubao-cluster">
+          <span class="cred-label">Cluster（默认 volcano_tts）</span>
+          <input id="input-doubao-cluster" class="input" placeholder="Cluster（默认 volcano_tts）" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="field-hint">在火山引擎语音技术控制台创建应用，获取 <b>AppID</b> 与 <b>Access Token</b>；Cluster 默认 <code>volcano_tts</code>。仅发送至 <code>openspeech.bytedance.com</code>。</div>
+        <div class="field-label-row voice-row">
+          <label class="field-label" for="select-doubao-voice">豆包音色</label>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-doubao">试听</button>
+        </div>
+        <select id="select-doubao-voice" class="input select"></select>
+        <div class="field-hint" id="doubao-voice-hint">内置 V1 HTTP 兼容的官方中文音色清单。</div>
+      </div>
+
+      <div class="field provider-block" id="zhipu-field">
+        <div class="field-label-row">
+          <label class="field-label" for="input-zhipu-key">智谱 GLM-TTS</label>
+          <span class="provider-inline" id="zhipu-config-status"></span>
+        </div>
+        <label class="cred-field cred-field-full" for="input-zhipu-key">
+          <span class="cred-label">API Key（留空时复用上方 GLM API Key）</span>
+          <input type="password" id="input-zhipu-key" class="input" placeholder="智谱 API Key（留空时复用上方 GLM API Key）" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="field-hint">使用 GLM-TTS，输出 WAV；仅发送至 <code>open.bigmodel.cn</code>。</div>
+        <div class="field-label-row voice-row">
+          <label class="field-label" for="select-zhipu-voice">智谱音色</label>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-zhipu">试听</button>
+        </div>
+        <select id="select-zhipu-voice" class="input select"></select>
+        <div class="field-hint" id="zhipu-voice-hint">内置 GLM-TTS 官方中文音色清单，默认彤彤。</div>
+      </div>
+
+      <div class="field provider-block" id="azure-field">
+        <div class="field-label-row">
+          <label class="field-label" for="input-azure-key">Azure Speech</label>
+          <span class="provider-inline" id="azure-config-status"></span>
+        </div>
+        <div class="cred-grid">
+          <label class="cred-field" for="input-azure-key">
+            <span class="cred-label">Subscription Key</span>
+            <input type="password" id="input-azure-key" class="input" placeholder="Azure Speech Subscription Key" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="cred-field" for="input-azure-region">
+            <span class="cred-label">Region（如 eastasia）</span>
+            <input type="text" id="input-azure-region" class="input" placeholder="Region，如 eastasia" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div class="field-hint">在 Azure Portal 创建 Speech 资源后复制 <b>Key</b> 与 <b>Region</b>（例如 <code>eastasia</code>）；区域仅允许小写字母和数字。仅发送至 <code>&lt;region&gt;.tts.speech.microsoft.com</code>。</div>
+        <div class="field-label-row voice-row" id="azure-voice-field">
           <label class="field-label" for="select-azure-voice">Azure 音色</label>
           <button type="button" class="btn btn-ghost btn-small" id="btn-preview-voice" title="用当前所选音色朗读一句示例">试听</button>
         </div>
         <select id="select-azure-voice" class="input select"></select>
-        <div class="field-hint" id="azure-voice-hint">从 Azure 拉取中文音色；未配置或拉取失败时使用内置清单，默认晓晓。</div>
+        <div class="field-hint" id="azure-voice-hint">从 Azure HTTP 拉取中文音色；未配置或拉取失败时使用内置清单，默认晓晓。</div>
       </div>
 
-      <div class="field" id="browser-voice-field" hidden>
-        <label class="field-label" for="select-voice">中文音色（浏览器语音）</label>
+      <div class="field provider-block" id="browser-voice-field">
+        <div class="field-label-row">
+          <label class="field-label" for="select-voice">中文音色（浏览器语音）</label>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-browser">试听</button>
+        </div>
         <select id="select-voice" class="input select">
           <option value="">自动选择（推荐中文普通话）</option>
         </select>
-        <div class="field-hint" id="voice-hint">使用 Chrome / macOS 内置中文语音；Azure 不可用时的回退音源。</div>
+        <div class="field-hint" id="voice-hint">使用 Chrome / macOS 内置中文语音；自然语音不可用时的回退音源。</div>
       </div>
 
       <div class="field">
@@ -166,13 +254,14 @@
 
     <footer class="footer">
       <span>API Key 仅存本机 · 无账号 · 无后端 · 无埋点</span>
-      <span>v0.2.0 M2</span>
+      <span>v0.3.0 M2</span>
     </footer>
   </div>
 
   <script src="../shared/constants.js"></script>
   <script src="../shared/util.js"></script>
   <script src="../shared/settings.js"></script>
+  <script src="../shared/multi-tts.js"></script>
   <script src="./popup.js"></script>
 </body>
 </html>

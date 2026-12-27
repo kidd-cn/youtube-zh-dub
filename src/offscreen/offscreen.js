@@ -1,6 +1,7 @@
 /*
  * Offscreen document (loaded by the service worker):
- *  - Owns Azure Speech MP3 playback with automatic per-sentence browser fallback.
+ *  - Owns BYOK natural TTS playback (MiniMax / 豆包 / 智谱 / Azure) with automatic
+ *    per-sentence browser SpeechSynthesis fallback and sticky degradation.
  *  - Owns tab audio capture + PCM16 WAV segmentation for the ASR fallback.
  *
  * TTS lives here (not in the content script) so tabCapture in ASR mode does not re-capture
@@ -13,9 +14,10 @@
   const ASR = Y.ASR;
 
   // ---------------------------------------------------------------------------
-  // TTS: Azure Speech + browser SpeechSynthesis fallback.
+  // TTS: BYOK natural providers (MiniMax / 豆包 / 智谱 / Azure) + browser fallback.
   // ---------------------------------------------------------------------------
   let currentTtsTabId = null;
+  const providerFetch = typeof fetch === 'function' ? fetch.bind(globalThis) : null;
 
   function sendTtsEvent(ev) {
     const msg = {
@@ -30,41 +32,44 @@
     } catch (e) { /* extension shutting down */ }
   }
 
-  let activeId = null, activeProvider = null, usedProvider = null, azureDown = false, fallbackReason = '';
-  const browserTts = new Y.BrowserSpeechTTS({ onEvent: function (ev) { if (ev.id === activeId) { if (ev.event === 'start') usedProvider = 'browser'; sendTtsEvent(ev); } } });
-  const azureTts = new Y.AzureSpeechTTS({ onEvent: function (ev) {
-    if (ev.id !== activeId) return;
-    if (ev.event === 'start') { usedProvider = 'azure'; sendTtsEvent(ev); return; }
-    if (ev.event === 'error') { azureDown = true; fallbackReason = ev.error || 'Azure 合成失败'; activeProvider = 'browser'; browserTts.speak({ id: ev.id, text: pendingPayload.text, rate: pendingPayload.rate, voiceName: ttsSettings.voiceName }); return; }
-    sendTtsEvent(ev);
-  }});
-  let pendingPayload = null;
-  let ttsSettings = { ttsProvider: 'azure', azureSpeechKey: '', azureRegion: '', azureVoiceName: 'zh-CN-XiaoxiaoNeural', voiceName: '' };
-  let lastAppliedProvider = null;
+  let ttsSettings = Y.normalizeTtsSettings(Y.DEFAULT_SETTINGS);
+  const ttsManager = new Y.TTSManager({
+    settings: ttsSettings,
+    fetchFn: providerFetch,
+    onEvent: sendTtsEvent
+  });
+  const browserTts = ttsManager.browser;
 
   // Offscreen documents have no chrome.storage: the service worker pushes TTS settings on
   // change (OFFSCREEN_APPLY_TTS_SETTINGS) and answers the boot-time OFFSCREEN_GET_SETTINGS.
   function applyTtsSettings(payload) {
-    const src = payload && typeof payload === 'object' ? payload : {};
-    ttsSettings = {
-      ttsProvider: src.ttsProvider === 'browser' ? 'browser' : 'azure',
-      azureSpeechKey: typeof src.azureSpeechKey === 'string' ? src.azureSpeechKey : '',
-      azureRegion: typeof src.azureRegion === 'string' ? src.azureRegion : '',
-      azureVoiceName: typeof src.azureVoiceName === 'string' ? src.azureVoiceName : 'zh-CN-XiaoxiaoNeural',
-      voiceName: typeof src.voiceName === 'string' ? src.voiceName : ''
-    };
-    azureTts.setSettings(ttsSettings);
-    if (ttsSettings.ttsProvider === 'azure' && lastAppliedProvider === 'browser') azureDown = false;
-    lastAppliedProvider = ttsSettings.ttsProvider;
+    ttsSettings = Y.normalizeTtsSettings(payload || {});
+    ttsManager.setSettings(ttsSettings);
   }
 
-  // Boot: pull current TTS settings from the service worker.
+  // Boot: pull current TTS settings from the service worker. Message handlers that depend
+  // on credentials/voices await this so a freshly created offscreen document never reports
+  // defaults before the first settings sync completes.
+  let bootSettled = false;
+  let resolveBootSettings;
+  const bootSettingsPromise = new Promise(function (resolve) { resolveBootSettings = resolve; });
+  function finishBootSettings() {
+    if (bootSettled) return;
+    bootSettled = true;
+    resolveBootSettings();
+  }
+  const bootSettingsTimer = setTimeout(finishBootSettings, 1500);
   try {
     chrome.runtime.sendMessage({ type: M.OFFSCREEN_GET_SETTINGS }, function (resp) {
       void chrome.runtime.lastError;
       if (resp && resp.ok && resp.settings) applyTtsSettings(resp.settings);
+      clearTimeout(bootSettingsTimer);
+      finishBootSettings();
     });
-  } catch (e) { /* extension shutting down */ }
+  } catch (e) {
+    clearTimeout(bootSettingsTimer);
+    finishBootSettings();
+  }
 
   // ---------------------------------------------------------------------------
   // Tab capture for ASR fallback
@@ -256,33 +261,31 @@
 
     if (type === M.OFFSCREEN_TTS_SPEAK) {
       currentTtsTabId = msg.tabId != null ? msg.tabId : null;
-      try {
-        activeId = msg.id; pendingPayload = { text: msg.text, rate: msg.rate };
-        const useAzure = ttsSettings.ttsProvider === 'azure' && !azureDown && azureTts.configured();
-        activeProvider = useAzure ? 'azure' : 'browser'; usedProvider = activeProvider;
-        if (useAzure) azureTts.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: ttsSettings.azureVoiceName });
-        else browserTts.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: ttsSettings.voiceName });
-        sendResponse({ ok: true });
-      } catch (e) {
-        sendResponse({ ok: false, error: (e && e.message) || String(e) });
-      }
-      return false;
+      bootSettingsPromise.then(function () {
+        try {
+          ttsManager.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: msg.voiceName || '' });
+          sendResponse({ ok: true });
+        } catch (e) {
+          sendResponse({ ok: false, error: (e && e.message) || String(e) });
+        }
+      });
+      return true;
     }
 
     if (type === M.OFFSCREEN_TTS_PAUSE) {
-      if (activeProvider === 'azure') azureTts.pause(); else browserTts.pause();
+      ttsManager.pause();
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_RESUME) {
-      if (activeProvider === 'azure') azureTts.resume(); else browserTts.resume();
+      ttsManager.resume();
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_CANCEL) {
-      azureTts.cancel(); browserTts.cancel(); activeId = null; pendingPayload = null;
+      ttsManager.cancel();
       sendResponse({ ok: true });
       return false;
     }
@@ -301,29 +304,50 @@
 
     if (type === M.OFFSCREEN_TTS_PREFETCH) {
       currentTtsTabId = msg.tabId != null ? msg.tabId : null;
-      try {
-        if (ttsSettings.ttsProvider === 'azure' && !azureDown) azureTts.prefetch({
-          text: msg.text,
-          rate: msg.rate,
-          voiceName: ttsSettings.azureVoiceName || ''
-        }).catch(function () { /* prefetch is best-effort; speak falls back to live synth */ });
-        sendResponse({ ok: true });
-      } catch (e) {
-        sendResponse({ ok: false, error: (e && e.message) || String(e) });
-      }
-      return false;
+      bootSettingsPromise.then(function () {
+        try {
+          ttsManager.prefetch({ text: msg.text, rate: msg.rate, voiceName: msg.voiceName || '' });
+          sendResponse({ ok: true });
+        } catch (e) {
+          sendResponse({ ok: false, error: (e && e.message) || String(e) });
+        }
+      });
+      return true;
+    }
+
+    if (type === M.OFFSCREEN_GET_PROVIDER_VOICES) {
+      (async function () {
+        try {
+          await bootSettingsPromise;
+          const res = await Y.getProviderVoices(msg.provider, ttsManager.settings, {
+            fetchFn: providerFetch,
+            timeoutMs: msg.timeoutMs
+          });
+          sendResponse(res);
+        } catch (e) {
+          sendResponse({
+            ok: false,
+            provider: msg.provider,
+            voices: [],
+            source: 'static',
+            error: (e && e.message) || String(e)
+          });
+        }
+      })();
+      return true;
     }
 
     if (type === M.OFFSCREEN_GET_AZURE_VOICES) {
       (async function () {
         try {
-          const res = await azureTts.getAzureVoices();
+          await bootSettingsPromise;
+          const res = await Y.getProviderVoices('azure', ttsManager.settings, { fetchFn: providerFetch });
           sendResponse({
             ok: true,
-            voices: res.voices,
-            source: res.source,
-            fetchedAt: res.fetchedAt || null,
-            error: res.error || null
+            voices: (res && res.voices) || [],
+            source: (res && res.source) || 'fallback',
+            fetchedAt: (res && res.fetchedAt) || null,
+            error: (res && res.error) || null
           });
         } catch (e) {
           sendResponse({ ok: false, voices: [], source: 'fallback', error: (e && e.message) || String(e) });
@@ -339,27 +363,37 @@
     }
 
     if (type === M.OFFSCREEN_GET_PROVIDER_STATE) {
-      sendResponse({
-        ok: true,
-        preferred: ttsSettings.ttsProvider, used: usedProvider, currentProvider: activeProvider,
-        azureDown: azureDown, lastFallbackReason: fallbackReason, active: activeId != null,
-        azureVoiceName: ttsSettings.azureVoiceName,
-        ttsProvider: ttsSettings.ttsProvider
+      bootSettingsPromise.then(function () {
+        sendResponse(Object.assign({ ok: true }, ttsManager.getState()));
       });
+      return true;
+    }
+
+    if (type === M.OFFSCREEN_TTS_RESET_DEGRADED) {
+      ttsManager.resetDegraded();
+      sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_PREVIEW) {
       currentTtsTabId = msg.tabId != null ? msg.tabId : null;
-      try {
-        const previewId = 'preview-' + Date.now(); activeId = previewId; pendingPayload = { text: msg.text || '你好，这是一段中文配音试听。', rate: 1 };
-        if (ttsSettings.ttsProvider === 'azure' && !azureDown && azureTts.configured()) { activeProvider = 'azure'; azureTts.speak({ id: previewId, text: pendingPayload.text, rate: 1, voiceName: msg.voiceName || ttsSettings.azureVoiceName }); }
-        else { activeProvider = 'browser'; browserTts.speak({ id: previewId, text: pendingPayload.text, rate: 1, voiceName: ttsSettings.voiceName }); }
-        sendResponse({ ok: true, previewId: previewId });
-      } catch (e) {
-        sendResponse({ ok: false, error: (e && e.message) || String(e) });
-      }
-      return false;
+      (async function () {
+        try {
+          await bootSettingsPromise;
+          const res = await ttsManager.preview({
+            provider: msg.provider || null,
+            voiceName: msg.voiceName || '',
+            text: msg.text || ''
+          });
+          sendResponse(res);
+        } catch (e) {
+          sendResponse({
+            ok: false,
+            error: { code: (e && e.code) || 'preview', message: (e && e.message) || String(e) }
+          });
+        }
+      })();
+      return true;
     }
 
     if (type === M.OFFSCREEN_START_CAPTURE) {
@@ -426,7 +460,7 @@
 
   // Clean up if the offscreen document is torn down.
   window.addEventListener('pagehide', function () {
-    try { azureTts.cancel(); browserTts.cancel(); } catch (e) {}
+    try { ttsManager.cancel(); browserTts.cancel(); } catch (e) {}
     stopCapture(null);
   });
 })();

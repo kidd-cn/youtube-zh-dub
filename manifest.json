@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "YouTube 中文配音（英→中）",
   "short_name": "YT 中文配音",
-  "version": "0.2.0",
-  "description": "在 YouTube 观看英文视频时，用中文语音实时替换原声（Azure Speech 自然音色 + BYOK 智谱 GLM，纯前端，无后端）。",
+  "version": "0.3.0",
+  "description": "在 YouTube 观看英文视频时，用中文语音实时替换原声（MiniMax / 豆包 / 智谱 GLM-TTS / Azure Speech 自然音色 + BYOK 智谱 GLM，纯前端，无后端）。",
   "minimum_chrome_version": "116",
   "permissions": [
     "storage",
@@ -15,6 +15,8 @@
     "https://www.youtube.com/*",
     "https://youtube.com/*",
     "https://open.bigmodel.cn/*",
+    "https://api.minimax.io/*",
+    "https://openspeech.bytedance.com/*",
     "https://*.tts.speech.microsoft.com/*"
   ],
   "background": {

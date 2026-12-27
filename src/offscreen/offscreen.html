@@ -5,12 +5,13 @@
   <title>YouTube 中文配音 - offscreen</title>
 </head>
 <body>
-  <!-- Offscreen document: TTS playback (Azure Speech + SpeechSynthesis fallback) + tab audio capture for ASR fallback.
+  <!-- Offscreen document: TTS playback (MiniMax / 豆包 / 智谱 / Azure + SpeechSynthesis fallback) + tab audio capture for ASR fallback.
        Note: offscreen documents have no chrome.storage — TTS settings are pushed in by the service worker. -->
   <script src="../shared/constants.js"></script>
   <script src="../shared/util.js"></script>
   <script src="../shared/asr.js"></script>
   <script src="../shared/tts.js"></script>
+  <script src="../shared/multi-tts.js"></script>
   <script src="../shared/azure-tts.js"></script>
   <script src="./offscreen.js"></script>
 </body>

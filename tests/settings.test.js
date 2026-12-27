@@ -22,27 +22,87 @@ test('sanitizeSettings applies defaults and clamps baseRate', () => {
   assert.equal(S.sanitizeSettings({ enabledPreference: 'yes' }).enabledPreference, false);
 });
 
-test('sanitizeSettings handles Azure fields and ignores old Edge fields', () => {
-  assert.equal(C.DEFAULT_SETTINGS.ttsProvider, 'azure');
+test('defaults target multi-provider auto selection and provider defaults', () => {
+  assert.equal(C.DEFAULT_SETTINGS.ttsProvider, 'auto');
+  assert.equal(C.DEFAULT_SETTINGS.minimaxVoiceName, 'Chinese (Mandarin)_Sweet_Lady');
+  assert.equal(C.DEFAULT_SETTINGS.doubaoVoiceName, 'zh_female_tianmeitaozi_mars_bigtts');
+  assert.equal(C.DEFAULT_SETTINGS.doubaoCluster, 'volcano_tts');
+  assert.equal(C.DEFAULT_SETTINGS.zhipuVoiceName, 'tongtong');
   assert.equal(C.DEFAULT_SETTINGS.azureVoiceName, 'zh-CN-XiaoxiaoNeural');
-  assert.equal(S.sanitizeSettings({ ttsProvider: 'browser' }).ttsProvider, 'browser');
-  assert.equal(S.sanitizeSettings({ ttsProvider: 'weird' }).ttsProvider, 'azure');
-  assert.equal(S.sanitizeSettings({ ttsProvider: null }).ttsProvider, 'azure');
-  assert.equal(S.sanitizeSettings({ azureVoiceName: '  zh-CN-YunxiNeural \n' }).azureVoiceName, 'zh-CN-YunxiNeural');
-  assert.equal(S.sanitizeSettings({ azureRegion: 'EASTASIA' }).azureRegion, 'eastasia');
+});
+
+test('sanitizeSettings handles all provider fields and rejects invalid providers', () => {
+  ['auto', 'minimax', 'doubao', 'zhipu', 'azure', 'browser'].forEach((p) => {
+    assert.equal(S.sanitizeSettings({ ttsProvider: p }).ttsProvider, p);
+  });
+  assert.equal(S.sanitizeSettings({ ttsProvider: 'weird' }).ttsProvider, 'auto');
+  assert.equal(S.sanitizeSettings({ ttsProvider: null }).ttsProvider, 'auto');
+  const s = S.sanitizeSettings({
+    minimaxApiKey: '  mm-key ',
+    minimaxGroupId: ' grp ',
+    minimaxVoiceName: ' v1 ',
+    doubaoAppId: ' app ',
+    doubaoAccessToken: ' tok ',
+    doubaoCluster: '   ',
+    doubaoVoiceName: ' dv ',
+    zhipuApiKey: ' zk ',
+    zhipuVoiceName: ' zv ',
+    azureSpeechKey: ' az ',
+    azureRegion: ' EASTASIA ',
+    azureVoiceName: '  zh-CN-YunxiNeural \n'
+  });
+  assert.equal(s.minimaxApiKey, 'mm-key');
+  assert.equal(s.minimaxGroupId, 'grp');
+  assert.equal(s.minimaxVoiceName, 'v1');
+  assert.equal(s.doubaoAppId, 'app');
+  assert.equal(s.doubaoAccessToken, 'tok');
+  assert.equal(s.doubaoCluster, 'volcano_tts');
+  assert.equal(s.doubaoVoiceName, 'dv');
+  assert.equal(s.zhipuApiKey, 'zk');
+  assert.equal(s.zhipuVoiceName, 'zv');
+  assert.equal(s.azureSpeechKey, 'az');
+  assert.equal(s.azureRegion, 'eastasia');
+  assert.equal(s.azureVoiceName, 'zh-CN-YunxiNeural');
   assert.equal(S.sanitizeSettings({ azureRegion: 'eastasia.evil' }).azureRegion, '');
-  const merged = S.mergeSettings(S.sanitizeSettings({ azureVoiceName: 'zh-CN-YunxiNeural' }), { ttsProvider: 'browser' });
-  assert.equal(merged.ttsProvider, 'browser');
-  assert.equal(merged.azureVoiceName, 'zh-CN-YunxiNeural');
 });
 
 test('mergeSettings merges partials without losing existing fields', () => {
-  const cur = S.sanitizeSettings({ apiKey: 'k1', baseRate: 1.1, voiceName: '婷婷' });
-  const next = S.mergeSettings(cur, { baseRate: 1.25 });
+  const cur = S.sanitizeSettings({ apiKey: 'k1', baseRate: 1.1, voiceName: '婷婷', minimaxApiKey: 'mm' });
+  const next = S.mergeSettings(cur, { baseRate: 1.25, ttsProvider: 'minimax' });
   assert.equal(next.apiKey, 'k1');
   assert.equal(next.voiceName, '婷婷');
+  assert.equal(next.minimaxApiKey, 'mm');
   assert.equal(next.baseRate, 1.25);
+  assert.equal(next.ttsProvider, 'minimax');
   assert.equal(next.asrFallbackEnabled, true);
+});
+
+test('legacy v1.2 settings migrate safely while preserving credentials', () => {
+  const legacyAzure = {
+    apiKey: 'glm',
+    ttsProvider: 'azure',
+    azureSpeechKey: 'az-key',
+    azureRegion: 'eastasia',
+    azureVoiceName: 'zh-CN-YunxiNeural',
+    baseRate: 1.1,
+    enabledPreference: true
+  };
+  const migrated = S.migrateSettings(legacyAzure);
+  assert.equal(migrated.ttsProvider, 'auto');
+  const sanitized = S.sanitizeSettings(migrated);
+  assert.equal(sanitized.ttsProvider, 'auto');
+  assert.equal(sanitized.azureSpeechKey, 'az-key');
+  assert.equal(sanitized.azureRegion, 'eastasia');
+  assert.equal(sanitized.azureVoiceName, 'zh-CN-YunxiNeural');
+  assert.equal(sanitized.baseRate, 1.1);
+  assert.equal(sanitized.enabledPreference, true);
+  // Legacy manual browser stays browser.
+  assert.equal(S.migrateSettings({ ttsProvider: 'browser' }).ttsProvider, 'browser');
+  // New-shape manual azure is preserved.
+  const newShape = { ttsProvider: 'azure', minimaxApiKey: '', azureSpeechKey: 'k' };
+  assert.equal(S.migrateSettings(newShape).ttsProvider, 'azure');
+  // Old Edge fields are ignored without crashing.
+  assert.equal(S.sanitizeSettings({ ttsProvider: 'edge', edgeVoice: 'x' }).ttsProvider, 'auto');
 });
 
 test('getSettings/saveSettings/onSettingsChanged work against chrome.storage.local mock', async () => {
@@ -82,6 +142,17 @@ test('getSettings/saveSettings/onSettingsChanged work against chrome.storage.loc
     off();
     await S.saveSettings({ voiceName: '美嘉' });
     assert.equal(seen.next.asrFallbackEnabled, false); // listener removed
+
+    // Manual provider selection persists, and legacy stored raw settings migrate on read.
+    await S.saveSettings({ ttsProvider: 'doubao', doubaoAppId: ' app1 ', doubaoAccessToken: ' tok1 ' });
+    const loaded = await S.getSettings();
+    assert.equal(loaded.ttsProvider, 'doubao');
+    assert.equal(loaded.doubaoAppId, 'app1');
+    assert.equal(loaded.doubaoAccessToken, 'tok1');
+    store[C.STORAGE_KEY] = { ttsProvider: 'azure', azureSpeechKey: 'legacy-key', azureRegion: 'eastasia' };
+    const migrated = await S.getSettings();
+    assert.equal(migrated.ttsProvider, 'auto');
+    assert.equal(migrated.azureSpeechKey, 'legacy-key');
   } finally {
     delete globalThis.chrome;
   }

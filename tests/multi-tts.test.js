@@ -1,0 +1,522 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+require('../src/shared/constants.js');
+const MT = require('../src/shared/multi-tts.js');
+
+function jsonResponse(body, status) {
+  const code = status || 200;
+  return {
+    ok: code >= 200 && code < 300,
+    status: code,
+    json: async () => body,
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function blobResponse(blob, status) {
+  const code = status || 200;
+  return {
+    ok: code >= 200 && code < 300,
+    status: code,
+    blob: async () => blob,
+    text: async () => ''
+  };
+}
+
+function bytesOfBlob(blob) {
+  return blob.arrayBuffer().then((buf) => Buffer.from(buf).toString('utf8'));
+}
+
+const BASE = {
+  apiKey: '',
+  minimaxApiKey: 'mm-key',
+  minimaxGroupId: 'mm-group',
+  minimaxVoiceName: 'Chinese (Mandarin)_Sweet_Lady',
+  doubaoAppId: 'db-app',
+  doubaoAccessToken: 'db-token',
+  doubaoCluster: 'volcano_tts',
+  doubaoVoiceName: 'zh_female_tianmeitaozi_mars_bigtts',
+  zhipuApiKey: 'zp-key',
+  zhipuVoiceName: 'tongtong',
+  azureSpeechKey: 'az-key',
+  azureRegion: 'eastasia',
+  azureVoiceName: 'zh-CN-XiaoxiaoNeural'
+};
+
+const flush = () => new Promise((r) => setImmediate(r));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('MiniMax synthesis uses t2a_v2, Bearer + GroupId, hex audio decoding', async () => {
+  const audio = Buffer.from('ID3-minimax-mp3');
+  let request;
+  const fetchFn = async (url, init) => {
+    request = { url, init };
+    return jsonResponse({
+      base_resp: { status_code: 0, status_msg: 'success' },
+      data: { audio: audio.toString('hex') }
+    });
+  };
+  const blob = await MT.synthesizeNaturalTts('minimax', BASE, { text: '你好', rate: 1.2 }, { fetchFn });
+  assert.match(request.url, /^https:\/\/api\.minimax\.io\/v1\/t2a_v2\?GroupId=mm-group$/);
+  assert.equal(request.init.headers.Authorization, 'Bearer mm-key');
+  const body = JSON.parse(request.init.body);
+  assert.equal(body.model, 'speech-2.6-hd');
+  assert.equal(body.text, '你好');
+  assert.equal(body.stream, false);
+  assert.equal(body.language_boost, 'Chinese');
+  assert.equal(body.voice_setting.voice_id, 'Chinese (Mandarin)_Sweet_Lady');
+  assert.equal(body.voice_setting.speed, 1.2);
+  assert.equal(body.audio_setting.format, 'mp3');
+  assert.equal(body.audio_setting.sample_rate, 24000);
+  assert.equal(blob.type, 'audio/mpeg');
+  assert.equal(await bytesOfBlob(blob), 'ID3-minimax-mp3');
+});
+
+test('MiniMax protocol errors and non-zero base_resp surface as protocol errors', async () => {
+  const fetchFn = async () => jsonResponse({ base_resp: { status_code: 1004, status_msg: 'invalid api key' }, data: {} });
+  await assert.rejects(
+    () => MT.synthesizeNaturalTts('minimax', BASE, { text: 'hi' }, { fetchFn }),
+    (err) => err.code === 'protocol' && /invalid api key/.test(err.message)
+  );
+  const badAudio = async () => jsonResponse({ base_resp: { status_code: 0 }, data: { audio: 'not-hex!!' } });
+  await assert.rejects(
+    () => MT.synthesizeNaturalTts('minimax', BASE, { text: 'hi' }, { fetchFn: badAudio }),
+    (err) => err.code === 'protocol' && /十六进制/.test(err.message)
+  );
+});
+
+test('豆包 V1 HTTP synthesis uses Bearer; token, cluster, base64 audio decoding', async () => {
+  const audio = Buffer.from('ID3-doubao-mp3');
+  let request;
+  const fetchFn = async (url, init) => {
+    request = { url, init };
+    return jsonResponse({ code: 3000, message: 'Success', data: audio.toString('base64') });
+  };
+  const blob = await MT.synthesizeNaturalTts('doubao', BASE, { text: '你好豆包', rate: 0.9 }, { fetchFn });
+  assert.equal(request.url, 'https://openspeech.bytedance.com/api/v1/tts');
+  assert.equal(request.init.headers.Authorization, 'Bearer;db-token');
+  const body = JSON.parse(request.init.body);
+  assert.equal(body.app.appid, 'db-app');
+  assert.equal(body.app.token, 'db-token');
+  assert.equal(body.app.cluster, 'volcano_tts');
+  assert.equal(body.user.uid, 'ytzh-extension');
+  assert.equal(body.audio.voice_type, 'zh_female_tianmeitaozi_mars_bigtts');
+  assert.equal(body.audio.encoding, 'mp3');
+  assert.equal(body.audio.speed_ratio, 0.9);
+  assert.equal(body.request.operation, 'query');
+  assert.equal(body.request.text, '你好豆包');
+  assert.ok(body.request.reqid);
+  assert.equal(blob.type, 'audio/mpeg');
+  assert.equal(await bytesOfBlob(blob), 'ID3-doubao-mp3');
+});
+
+test('豆包 returns protocol error for non-3000 code', async () => {
+  const fetchFn = async () => jsonResponse({ code: 3050, message: 'voice type not supported', data: null });
+  await assert.rejects(
+    () => MT.synthesizeNaturalTts('doubao', BASE, { text: 'hi' }, { fetchFn }),
+    (err) => err.code === 'protocol' && /3050/.test(err.message) && /not supported/.test(err.message)
+  );
+});
+
+test('智谱 GLM-TTS synthesis requests wav and reuses GLM apiKey when zhipu key blank', async () => {
+  const wav = Buffer.from('RIFF-zhipu-wav');
+  let request;
+  const fetchFn = async (url, init) => {
+    request = { url, init };
+    return blobResponse(new Blob([wav], { type: 'audio/wav' }));
+  };
+  const blob = await MT.synthesizeNaturalTts('zhipu', Object.assign({}, BASE, { apiKey: 'glm-shared', zhipuApiKey: '' }), { text: '你好智谱', rate: 1.1 }, { fetchFn });
+  assert.equal(request.url, 'https://open.bigmodel.cn/api/paas/v4/audio/speech');
+  assert.equal(request.init.headers.Authorization, 'Bearer glm-shared');
+  const body = JSON.parse(request.init.body);
+  assert.equal(body.model, 'glm-tts');
+  assert.equal(body.input, '你好智谱');
+  assert.equal(body.voice, 'tongtong');
+  assert.equal(body.response_format, 'wav');
+  assert.equal(body.speed, 1.1);
+  assert.equal(await bytesOfBlob(blob), 'RIFF-zhipu-wav');
+  // Zhipu-specific key takes priority when present.
+  let auth = '';
+  await MT.synthesizeNaturalTts('zhipu', Object.assign({}, BASE, { apiKey: 'glm', zhipuApiKey: 'zhipu-specific' }), { text: 'hi' }, {
+    fetchFn: async (url, init) => { auth = init.headers.Authorization; return blobResponse(new Blob(['wav'])); }
+  });
+  assert.equal(auth, 'Bearer zhipu-specific');
+});
+
+test('Azure synthesis posts escaped SSML and required headers', async () => {
+  const mp3 = Buffer.from('ID3-azure-mp3');
+  let request;
+  const fetchFn = async (url, init) => {
+    request = { url, init };
+    return blobResponse(new Blob([mp3], { type: 'audio/mpeg' }));
+  };
+  const blob = await MT.synthesizeNaturalTts('azure', BASE, { text: 'a < b', rate: 1.2 }, { fetchFn });
+  assert.equal(request.url, 'https://eastasia.tts.speech.microsoft.com/cognitiveservices/v1');
+  assert.equal(request.init.headers['Ocp-Apim-Subscription-Key'], 'az-key');
+  assert.equal(request.init.headers['X-Microsoft-OutputFormat'], 'audio-24khz-48kbitrate-mono-mp3');
+  assert.match(request.init.body, /a &lt; b/);
+  assert.match(request.init.body, /rate="20%"/);
+  assert.equal(await bytesOfBlob(blob), 'ID3-azure-mp3');
+});
+
+test('every provider maps HTTP errors and timeouts to readable typed errors', async () => {
+  const errFetchers = {
+    minimax: async () => jsonResponse({ base_resp: { status_msg: 'unauthorized' } }, 401),
+    doubao: async () => jsonResponse({ message: 'forbidden' }, 403),
+    zhipu: async () => jsonResponse({ error: { message: 'bad key' } }, 401),
+    azure: async () => jsonResponse({ message: 'invalid subscription' }, 401)
+  };
+  for (const provider of ['minimax', 'doubao', 'zhipu', 'azure']) {
+    await assert.rejects(
+      () => MT.synthesizeNaturalTts(provider, BASE, { text: 'hi' }, { fetchFn: errFetchers[provider] }),
+      (err) => err.code === 'http' && err.status === (provider === 'doubao' ? 403 : 401) && err.provider === provider,
+      provider + ' HTTP error'
+    );
+    const hang = () => new Promise(() => {});
+    await assert.rejects(
+      () => MT.synthesizeNaturalTts(provider, BASE, { text: 'hi' }, { fetchFn: hang, timeoutMs: 20 }),
+      (err) => err.code === 'timeout' && err.provider === provider,
+      provider + ' timeout'
+    );
+  }
+  await assert.rejects(
+    () => MT.synthesizeNaturalTts('minimax', BASE, { text: 'hi' }, { fetchFn: async () => { throw new Error('offline'); } }),
+    (err) => err.code === 'network' && /offline/.test(err.message)
+  );
+});
+
+test('credential validation reports missing fields and invalid Azure region', () => {
+  const empty = MT.normalizeTtsSettings({});
+  for (const p of MT.TTS_PROVIDER_PRIORITY) {
+    assert.equal(MT.isProviderConfigured(p, empty), false, p + ' should be unconfigured');
+    assert.equal(MT.validateProviderCredentials(p, empty).ok, false);
+  }
+  assert.match(MT.validateProviderCredentials('minimax', { minimaxApiKey: 'k' }).message, /Group ID/);
+  assert.match(MT.validateProviderCredentials('minimax', { minimaxGroupId: 'g' }).message, /API Key/);
+  assert.match(MT.validateProviderCredentials('doubao', { doubaoAppId: 'a' }).message, /Access Token/);
+  assert.match(MT.validateProviderCredentials('doubao', { doubaoAccessToken: 't' }).message, /AppID/);
+  assert.match(MT.validateProviderCredentials('zhipu', {}).message, /智谱 API Key/);
+  assert.match(MT.validateProviderCredentials('azure', { azureSpeechKey: 'k' }).message, /Region/);
+  assert.match(MT.validateProviderCredentials('azure', { azureSpeechKey: 'k', azureRegion: 'east.asia' }).message, /小写字母和数字/);
+  assert.equal(MT.isProviderConfigured('minimax', { minimaxApiKey: 'k', minimaxGroupId: 'g' }), true);
+  assert.equal(MT.isProviderConfigured('doubao', { doubaoAppId: 'a', doubaoAccessToken: 't' }), true);
+  assert.equal(MT.isProviderConfigured('zhipu', { apiKey: 'glm' }), true);
+  assert.equal(MT.isProviderConfigured('zhipu', { zhipuApiKey: 'zk' }), true);
+  assert.equal(MT.isProviderConfigured('azure', { azureSpeechKey: 'k', azureRegion: 'EastAsia' }), true);
+  assert.equal(MT.isProviderConfigured('azure', { azureSpeechKey: 'k', azureRegion: 'eastasia.evil' }), false);
+  assert.equal(MT.isProviderConfigured('browser', {}), true);
+});
+
+test('auto selection follows MiniMax → 豆包 → 智谱 → Azure priority and manual choice is honored', () => {
+  const all = Object.assign({}, BASE, { zhipuApiKey: 'zk' });
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'auto' })), 'minimax');
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'auto', minimaxApiKey: '' })), 'doubao');
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'auto', minimaxApiKey: '', doubaoAppId: '' })), 'zhipu');
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'auto', minimaxApiKey: '', doubaoAppId: '', zhipuApiKey: '' })), 'azure');
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'auto', minimaxApiKey: '', doubaoAppId: '', zhipuApiKey: '', azureSpeechKey: '' })), 'browser');
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'browser' })), 'browser');
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'zhipu' })), 'zhipu');
+  // Manual selection of an unconfigured provider falls back to browser (and never auto-tries another cloud provider).
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'zhipu', zhipuApiKey: '', apiKey: '' })), 'browser');
+  assert.equal(MT.selectTtsProvider(Object.assign({}, all, { ttsProvider: 'doubao', doubaoAccessToken: '' })), 'browser');
+});
+
+test('voice lists: MiniMax/Azure dynamic grouping with static fallback; Doubao/Zhipu curated static', async () => {
+  assert.ok(MT.getProviderStaticVoices('doubao').some((v) => v.name === 'zh_female_tianmeitaozi_mars_bigtts'));
+  assert.ok(MT.getProviderStaticVoices('zhipu').some((v) => v.name === 'tongtong' && v.default));
+  let fetchCalls = 0;
+  const staticDoubao = await MT.getProviderVoices('doubao', BASE, { fetchFn: async () => { fetchCalls++; throw new Error('nope'); } });
+  assert.equal(fetchCalls, 0);
+  assert.equal(staticDoubao.source, 'static');
+  assert.ok(staticDoubao.voices.length >= 4);
+
+  let mmReq;
+  const mmLive = await MT.getProviderVoices('minimax', BASE, {
+    fetchFn: async (url, init) => {
+      mmReq = { url, init };
+      return jsonResponse({
+        system_voice: [
+          { voice_id: 'Chinese (Mandarin)_News_Anchor', voice_name: '新闻主播', language: 'Chinese' },
+          { voice_id: 'English_Graceful_Lady', voice_name: 'Graceful Lady', language: 'English' },
+          { voice_id: 'Chinese (Cantonese)_Host', voice_name: '粤语主持', language: 'Cantonese' }
+        ]
+      });
+    }
+  });
+  assert.equal(mmReq.url, 'https://api.minimax.io/v1/get_voice?GroupId=mm-group');
+  assert.equal(mmReq.init.headers.Authorization, 'Bearer mm-key');
+  assert.equal(JSON.parse(mmReq.init.body).voice_type, 'system');
+  assert.equal(mmLive.source, 'live');
+  assert.deepEqual(mmLive.voices.map((v) => v.name), ['Chinese (Mandarin)_News_Anchor', 'Chinese (Cantonese)_Host']);
+  assert.equal(mmLive.voices[0].group, '普通话');
+  assert.equal(mmLive.voices[1].group, '粤语');
+  assert.ok(mmLive.voices.some((v) => v.default));
+
+  const mmFallback = await MT.getProviderVoices('minimax', BASE, {
+    fetchFn: async () => jsonResponse({ message: 'boom' }, 500)
+  });
+  assert.equal(mmFallback.source, 'fallback');
+  assert.ok(mmFallback.voices.some((v) => v.name === 'Chinese (Mandarin)_Sweet_Lady'));
+  assert.match(mmFallback.error, /500/);
+
+  let azReq;
+  const azLive = await MT.getProviderVoices('azure', BASE, {
+    fetchFn: async (url, init) => {
+      azReq = { url, init };
+      return jsonResponse([
+        { ShortName: 'en-US-JennyNeural', Locale: 'en-US' },
+        { ShortName: 'zh-CN-XiaoxiaoNeural', Locale: 'zh-CN', LocalName: '晓晓', Gender: 'Female' },
+        { ShortName: 'zh-HK-HiuGaaiNeural', Locale: 'zh-HK', LocalName: '晓佳', Gender: 'Female' },
+        { ShortName: 'zh-TW-HsiaoChenNeural', Locale: 'zh-TW', LocalName: '晓臻' }
+      ]);
+    }
+  });
+  assert.equal(azReq.url, 'https://eastasia.tts.speech.microsoft.com/cognitiveservices/voices/list');
+  assert.equal(azReq.init.headers['Ocp-Apim-Subscription-Key'], 'az-key');
+  assert.equal(azLive.source, 'live');
+  assert.equal(azLive.voices[0].name, 'zh-CN-XiaoxiaoNeural');
+  assert.deepEqual(Array.from(new Set(azLive.voices.map((v) => v.group))).sort(), ['中文（台湾）', '普通话（中国大陆）', '粤语（香港）'].sort());
+  const azFallback = await MT.getProviderVoices('azure', Object.assign({}, BASE, { azureSpeechKey: '' }));
+  assert.equal(azFallback.source, 'fallback');
+  assert.ok(azFallback.voices.some((v) => v.name === 'zh-CN-XiaoxiaoNeural'));
+});
+
+class FakeBrowserTTS {
+  constructor() {
+    this.onEvent = () => {};
+    this.calls = [];
+    this.current = null;
+    this.paused = 0;
+    this.resumed = 0;
+    this.cancelled = 0;
+    this.autoStart = true;
+  }
+  speak(payload) {
+    this.calls.push(payload);
+    this.current = payload;
+    if (this.autoStart) {
+      Promise.resolve().then(() => {
+        if (this.current === payload) this.onEvent({ id: payload.id, event: 'start', error: null });
+      });
+    }
+  }
+  finishCurrent() {
+    const p = this.current;
+    if (!p) return;
+    this.current = null;
+    this.onEvent({ id: p.id, event: 'end', error: null });
+  }
+  pause() { this.paused++; }
+  resume() { this.resumed++; }
+  cancel() { this.cancelled++; this.current = null; }
+  async getVoices() { return []; }
+}
+
+class FakeAudio {
+  constructor(src) {
+    this.src = src;
+    this.paused = false;
+    this.playCalls = 0;
+    FakeAudio.instances.push(this);
+  }
+  play() {
+    this.playCalls++;
+    if (this.onplaying) this.onplaying();
+    return Promise.resolve();
+  }
+  pause() { this.paused = true; }
+}
+FakeAudio.instances = [];
+
+function makeManager(fetchFn, extra) {
+  FakeAudio.instances = [];
+  const events = [];
+  const browser = new FakeBrowserTTS();
+  const revoked = [];
+  let urlSeq = 0;
+  const manager = new MT.TTSManager(Object.assign({
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, { ttsProvider: 'auto' })),
+    fetchFn,
+    AudioCtor: FakeAudio,
+    createObjectUrl: () => 'blob:test-' + (++urlSeq),
+    revokeObjectUrl: (url) => revoked.push(url),
+    browserTts: browser,
+    onEvent: (ev) => events.push(ev),
+    firstAudioTimeoutMs: 200
+  }, extra || {}));
+  return { manager, browser, events, revoked };
+}
+
+test('TTSManager plays natural audio then completes with start/end and revokes blob URL', async () => {
+  const audio = Buffer.from('ID3-manager');
+  let fetchCalls = 0;
+  const { manager, browser, events, revoked } = makeManager(async () => {
+    fetchCalls++;
+    return jsonResponse({ base_resp: { status_code: 0 }, data: { audio: audio.toString('hex') } });
+  });
+  manager.speak({ id: 's1', text: '第一句', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  assert.equal(fetchCalls, 1);
+  assert.equal(browser.calls.length, 0);
+  assert.equal(events[0].id, 's1');
+  assert.equal(events[0].event, 'start');
+  assert.equal(manager.getState().currentProvider, 'minimax');
+  assert.equal(manager.getState().used, 'minimax');
+  assert.equal(manager.getState().degraded, false);
+  const audioEl = FakeAudio.instances[FakeAudio.instances.length - 1];
+  assert.equal(audioEl.src, 'blob:test-1');
+  audioEl.onended();
+  assert.equal(events[events.length - 1].event, 'end');
+  assert.deepEqual(revoked, ['blob:test-1']);
+  assert.equal(manager.getState().active, false);
+});
+
+test('TTSManager failure falls back to browser for same sentence, sticks degraded until reset/switch', async () => {
+  let mode = 'fail';
+  let fetchCalls = 0;
+  const { manager, browser, events } = makeManager(async () => {
+    fetchCalls++;
+    if (mode === 'fail') return jsonResponse({ message: 'server down' }, 500);
+    return jsonResponse({ base_resp: { status_code: 0 }, data: { audio: Buffer.from('ok').toString('hex') } });
+  });
+  manager.speak({ id: 's1', text: '第一句失败', rate: 1, voiceName: '美嘉' });
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(fetchCalls, 1);
+  assert.equal(browser.calls.length, 1);
+  assert.equal(browser.calls[0].id, 's1');
+  assert.equal(browser.calls[0].text, '第一句失败');
+  assert.equal(browser.calls[0].voiceName, '美嘉');
+  assert.equal(events.some((e) => e.id === 's1' && e.event === 'start'), true);
+  let state = manager.getState();
+  assert.equal(state.degraded, true);
+  assert.equal(state.currentProvider, 'browser');
+  assert.equal(state.used, 'browser');
+  assert.equal(state.preferred, 'minimax');
+  assert.match(state.lastFallbackReason, /500/);
+
+  // Second sentence stays on browser without trying another provider or same provider.
+  manager.speak({ id: 's2', text: '第二句', rate: 1, voiceName: '' });
+  await flush();
+  assert.equal(fetchCalls, 1);
+  assert.equal(browser.calls.length, 2);
+  assert.equal(browser.calls[1].id, 's2');
+  assert.equal(manager.getState().degraded, true);
+
+  // Retry reset clears sticky state; next sentence tries MiniMax again.
+  manager.resetDegraded();
+  state = manager.getState();
+  assert.equal(state.degraded, false);
+  assert.equal(state.lastFallbackReason, '');
+  mode = 'ok';
+  manager.speak({ id: 's3', text: '第三句', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  assert.equal(fetchCalls, 2);
+  assert.equal(browser.calls.length, 2);
+  assert.equal(manager.getState().used, 'minimax');
+
+  // Manual provider switch also clears a sticky degraded state.
+  mode = 'fail';
+  manager.speak({ id: 's4', text: '第四句', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  assert.equal(manager.getState().degraded, true);
+  manager.setSettings({ ttsProvider: 'azure', azureSpeechKey: 'az-key', azureRegion: 'eastasia' });
+  state = manager.getState();
+  assert.equal(state.degraded, false);
+  assert.equal(state.preferred, 'azure');
+});
+
+test('first audio >3s timeout falls back to browser and marks sticky degraded', async () => {
+  let fetchCalls = 0;
+  const { manager, browser, events } = makeManager(() => {
+    fetchCalls++;
+    return new Promise(() => {});
+  }, { firstAudioTimeoutMs: 25 });
+  manager.speak({ id: 'slow', text: '超时句子', rate: 1, voiceName: '' });
+  await sleep(60);
+  await flush();
+  assert.equal(fetchCalls, 1);
+  assert.equal(browser.calls.length, 1);
+  assert.equal(browser.calls[0].id, 'slow');
+  assert.ok(events.some((e) => e.id === 'slow' && e.event === 'start'));
+  const state = manager.getState();
+  assert.equal(state.degraded, true);
+  assert.equal(state.currentProvider, 'browser');
+  assert.match(state.lastFallbackReason, /首音频超过/);
+});
+
+test('prefetch is memory-only, consumed by matching sentence, and cleared on cancel', async () => {
+  let fetchCalls = 0;
+  const { manager } = makeManager(async () => {
+    fetchCalls++;
+    return jsonResponse({ base_resp: { status_code: 0 }, data: { audio: Buffer.from('prefetch').toString('hex') } });
+  });
+  await manager.prefetch({ text: '下一句', rate: 1 });
+  assert.equal(fetchCalls, 1);
+  manager.speak({ id: 'p1', text: '下一句', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  assert.equal(fetchCalls, 1); // consumed prefetch, no second request
+  assert.equal(manager.getState().used, 'minimax');
+  // Prefetch then cancel before speak discards it; next speak performs a fresh request.
+  await manager.prefetch({ text: '被取消的句子', rate: 1 });
+  assert.equal(fetchCalls, 2);
+  manager.cancel();
+  manager.speak({ id: 'p2', text: '被取消的句子', rate: 1, voiceName: '' });
+  await flush();
+  await flush();
+  assert.equal(fetchCalls, 3);
+});
+
+test('preview synthesizes selected provider/voice, reports errors without degrading state', async () => {
+  let requestBody = null;
+  let mode = 'ok';
+  const { manager, browser } = makeManager(async (url, init) => {
+    requestBody = JSON.parse(init.body);
+    if (mode === 'fail') return jsonResponse({ message: 'preview failed' }, 400);
+    return jsonResponse({ base_resp: { status_code: 0 }, data: { audio: Buffer.from('preview-audio').toString('hex') } });
+  });
+  const ok = await manager.preview({ provider: 'minimax', voiceName: 'Chinese (Mandarin)_News_Anchor', text: '试听一下' });
+  assert.equal(ok.ok, true);
+  assert.ok(String(ok.previewId).startsWith('preview-'));
+  assert.equal(requestBody.voice_setting.voice_id, 'Chinese (Mandarin)_News_Anchor');
+  assert.equal(requestBody.text, '试听一下');
+  assert.equal(manager.getState().degraded, false);
+
+  mode = 'fail';
+  const failed = await manager.preview({ provider: 'minimax', voiceName: '', text: '试听失败' });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, 'http');
+  assert.match(failed.error.message, /400/);
+  assert.equal(manager.getState().degraded, false);
+  assert.equal(browser.calls.length, 0);
+
+  // Unconfigured provider preview fails validation without any network call.
+  manager.setSettings({ minimaxApiKey: '', minimaxGroupId: '' });
+  const unconfigured = await manager.preview({ provider: 'minimax', voiceName: '', text: 'x' });
+  assert.equal(unconfigured.ok, false);
+  assert.equal(unconfigured.error.code, 'config');
+  // Browser preview remains available as explicit preview choice.
+  const browserCallsBefore = browser.calls.length;
+  const browserPreview = await manager.preview({ provider: 'browser', voiceName: '', text: '试听内置' });
+  assert.equal(browserPreview.ok, true);
+  assert.ok(browser.calls.length > browserCallsBefore);
+});
+
+test('TTSManager manual browser selection bypasses network and uses speech fallback', async () => {
+  let fetchCalls = 0;
+  const { manager, browser } = makeManager(async () => { fetchCalls++; throw new Error('should not be called'); },
+    { settings: MT.normalizeTtsSettings(Object.assign({}, BASE, { ttsProvider: 'browser' })) });
+  manager.speak({ id: 'b1', text: '内置语音', rate: 1, voiceName: '婷婷' });
+  await flush();
+  assert.equal(fetchCalls, 0);
+  assert.equal(browser.calls.length, 1);
+  assert.equal(browser.calls[0].voiceName, '婷婷');
+  assert.equal(manager.getState().preferred, 'browser');
+  assert.equal(manager.getState().used, 'browser');
+});
