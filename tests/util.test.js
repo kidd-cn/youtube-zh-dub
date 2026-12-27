@@ -72,6 +72,27 @@ test('language code + error helpers', () => {
   assert.equal(U.formatDurationMs(9000), '9秒');
 });
 
+test('pushCoalescedError merges consecutive content_safety errors and enforces max length', () => {
+  const list = [];
+  U.pushCoalescedError(list, { time: 1, code: 'api_error', message: 'other' }, 30);
+  U.pushCoalescedError(list, { time: 2, code: 'content_safety', message: '第 1 句', status: 400 }, 30);
+  U.pushCoalescedError(list, { time: 3, code: 'content_safety', message: '第 2 句', status: 400, detail: 'safety' }, 30);
+  assert.equal(list.length, 2);
+  assert.equal(list[1].code, 'content_safety');
+  assert.equal(list[1].count, 2);
+  assert.equal(list[1].message, '第 2 句');
+  assert.equal(list[1].time, 3);
+  assert.equal(list[1].detail, 'safety');
+  U.pushCoalescedError(list, { time: 4, code: 'api_error', message: 'breaks run' }, 30);
+  assert.equal(list.length, 3);
+  U.pushCoalescedError(list, { time: 5, code: 'content_safety', message: '第 3 句', status: 400 }, 30);
+  assert.equal(list.length, 4);
+  assert.equal(list[3].count, undefined);
+  const small = [];
+  for (let i = 0; i < 5; i++) U.pushCoalescedError(small, { code: 'other' + i, message: 'm' }, 3);
+  assert.deepEqual(small.map((x) => x.code), ['other2', 'other3', 'other4']);
+});
+
 test('hashString is deterministic and changes with whitespace differences', () => {
   assert.equal(U.hashString('hello'), U.hashString('hello'));
   assert.notEqual(U.hashString('hello'), U.hashString('hello '));

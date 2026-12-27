@@ -206,6 +206,148 @@ test('translateText treats empty model output as retryable invalid_response', as
 });
 
 // ---------------------------------------------------------------------------
+// 内容安全 400：识别、隔离最小提示重试、级联防护与仍拦截时仅跳过一句
+// ---------------------------------------------------------------------------
+const CONTENT_SAFETY_BODY = JSON.stringify({
+  error: {
+    code: '1301',
+    message: '系统检测到输入或生成内容可能包含不安全或敏感内容，请您避免输入易产生敏感内容的提示语，感谢您的配合。'
+  }
+});
+
+test('classifyHttpError distinguishes Zhipu content-safety 400 from rate limit and other 400s', () => {
+  const safety = A.classifyHttpError(400, CONTENT_SAFETY_BODY);
+  assert.equal(safety.code, 'content_safety');
+  assert.equal(safety.retryable, false);
+  assert.equal(safety.contentSafety, true);
+  assert.equal(safety.status, 400);
+  assert.match(safety.message, /内容安全|敏感内容/);
+  assert.equal(A.isContentSafetyError(safety), true);
+
+  const other = A.classifyHttpError(400, '{"error":{"message":"bad request"}}');
+  assert.equal(other.code, 'api_error');
+  assert.equal(other.contentSafety, false);
+  assert.equal(A.isContentSafetyError(other), false);
+
+  const rate = A.classifyHttpError(429, '{"error":{"code":"1302","message":"该模型当前访问量过大，请您稍后再试"}}');
+  assert.equal(rate.code, 'rate_limit');
+  assert.equal(rate.contentSafety, false);
+});
+
+test('content-safety 400 retries once with isolated minimal prompt and keeps the translation', async () => {
+  const bodies = [];
+  let safetyCalls = 0;
+  const fetchImpl = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    bodies.push(body);
+    if (bodies.length === 1) return textResponse(CONTENT_SAFETY_BODY, 400);
+    return jsonResponse({ choices: [{ message: { content: '隔离重试成功译文' } }] });
+  };
+  const result = await A.translateText({
+    apiKey: 'k',
+    text: 'This sentence is flagged with video metadata.',
+    title: 'Sensitive Video Title',
+    description: 'SENSITIVE_DESCRIPTION',
+    fetchImpl,
+    sleepFn: async () => {},
+    onContentSafety: () => { safetyCalls++; }
+  });
+  assert.equal(result, '隔离重试成功译文');
+  assert.equal(bodies.length, 2);
+  assert.equal(safetyCalls, 1);
+  // 第一次携带标题/简介上下文；隔离重试仅发当前句的最小提示，不含标题/简介。
+  const firstUser = bodies[0].messages[1].content;
+  assert.match(firstUser, /视频标题：Sensitive Video Title/);
+  assert.match(firstUser, /SENSITIVE_DESCRIPTION/);
+  const isolatedUser = bodies[1].messages[1].content;
+  assert.ok(!isolatedUser.includes('Sensitive Video Title'));
+  assert.ok(!isolatedUser.includes('SENSITIVE_DESCRIPTION'));
+  assert.ok(!isolatedUser.includes('视频标题'));
+  assert.match(isolatedUser, /This sentence is flagged with video metadata\./);
+  assert.equal(bodies[1].model, bodies[0].model);
+});
+
+test('blocked sentence still fails only itself after one isolated retry; later sentences recover without poisoned context', async () => {
+  const bodies = [];
+  const policy = A.createVideoContextPolicy();
+  let safetyCalls = 0;
+  let failAllForBlocked = true;
+  const fetchImpl = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    bodies.push(body);
+    const user = body.messages[1].content;
+    if (failAllForBlocked) return textResponse(CONTENT_SAFETY_BODY, 400);
+    if (user.includes('SENSITIVE_DESCRIPTION') || user.includes('Sensitive Video Title')) {
+      return textResponse(CONTENT_SAFETY_BODY, 400);
+    }
+    return jsonResponse({ choices: [{ message: { content: '后续句已恢复译文' } }] });
+  };
+
+  await assert.rejects(
+    () => A.translateText({
+      apiKey: 'k',
+      text: 'flagged sentence',
+      title: 'Sensitive Video Title',
+      description: 'SENSITIVE_DESCRIPTION',
+      fetchImpl,
+      sleepFn: async () => {},
+      onContentSafety: () => { safetyCalls++; policy.markContentSafety('vid1'); }
+    }),
+    (e) => e.code === 'content_safety' && e.retryable === false && e.contentSafety === true && /仅跳过当前句/.test(e.message)
+  );
+  // 原文上下文请求 + 隔离最小提示重试 = 2 次；仍被拦截立即失败，没有退避/整链无限重试。
+  assert.equal(bodies.length, 2);
+  assert.equal(safetyCalls, 1);
+  assert.ok(!bodies[1].messages[1].content.includes('SENSITIVE_DESCRIPTION'));
+
+  assert.equal(policy.isMinimal('vid1'), true);
+  const next = policy.forRequest('vid1', { title: 'Sensitive Video Title', description: 'SENSITIVE_DESCRIPTION' });
+  assert.equal(next.minimalPrompt, true);
+  assert.equal(next.title, '');
+  assert.equal(next.description, '');
+  assert.equal(policy.forRequest('vid2', { title: 'Other', description: 'Other desc' }).minimalPrompt, false);
+
+  failAllForBlocked = false;
+  const recovered = await A.translateText({
+    apiKey: 'k',
+    text: 'following sentence must recover',
+    title: next.title,
+    description: next.description,
+    minimalPrompt: next.minimalPrompt,
+    fetchImpl,
+    sleepFn: async () => {}
+  });
+  assert.equal(recovered, '后续句已恢复译文');
+  assert.equal(bodies.length, 3);
+  const recoveredUser = bodies[2].messages[1].content;
+  assert.ok(!recoveredUser.includes('Sensitive Video Title'));
+  assert.ok(!recoveredUser.includes('SENSITIVE_DESCRIPTION'));
+  assert.ok(!recoveredUser.includes('flagged sentence'));
+  assert.match(recoveredUser, /following sentence must recover/);
+});
+
+test('already-minimal blocked sentence makes exactly one request and does not loop', async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    return textResponse(CONTENT_SAFETY_BODY, 400);
+  };
+  await assert.rejects(
+    () => A.translateText({
+      apiKey: 'k',
+      text: 'still blocked sentence',
+      title: 'Should Not Be Sent',
+      description: 'Should Not Be Sent Either',
+      minimalPrompt: true,
+      fetchImpl,
+      sleepFn: async () => {}
+    }),
+    (e) => e.code === 'content_safety' && e.contentSafety === true && /仅跳过当前句/.test(e.message)
+  );
+  assert.equal(calls, 1);
+});
+
+// ---------------------------------------------------------------------------
 // 免费文本模型回退链（PRD 5.2/8）
 // ---------------------------------------------------------------------------
 test('translateText falls back to the next free model immediately on 429 and reports it via onModelUsed', async () => {

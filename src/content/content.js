@@ -160,8 +160,13 @@
   }
 
   function recordError(code, message, extra) {
-    state.errors.push(Object.assign({ time: Date.now(), code: code || 'error', message: String(message || '') }, extra || {}));
-    if (state.errors.length > Y.MAX_ERROR_LOG) state.errors.splice(0, state.errors.length - Y.MAX_ERROR_LOG);
+    const entry = Object.assign({ time: Date.now(), code: code || 'error', message: String(message || '') }, extra || {});
+    if (Y.pushCoalescedError) {
+      Y.pushCoalescedError(state.errors, entry, Y.MAX_ERROR_LOG);
+    } else {
+      state.errors.push(entry);
+      if (state.errors.length > Y.MAX_ERROR_LOG) state.errors.splice(0, state.errors.length - Y.MAX_ERROR_LOG);
+    }
     broadcastState();
   }
 

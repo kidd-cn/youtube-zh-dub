@@ -166,6 +166,8 @@ function serializeError(err) {
 // 该视频后续句子直接从它开始，避免逐句重复撞限流模型。
 // ---------------------------------------------------------------------------
 const preferredModelByVideo = new Map(); // videoId -> 上次翻译成功的免费模型
+// videoId -> 曾触发内容安全：之后该视频直接用无上下文最小提示，阻止污染后续句子
+const translationContextPolicy = U.createVideoContextPolicy();
 
 function modelChainForVideo(videoId) {
   const base = (C.TRANSLATION_MODEL_CHAIN && C.TRANSLATION_MODEL_CHAIN.length)
@@ -337,13 +339,18 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         console.warn('[YTZH] cache read failed', e);
       }
       const settings = await U.getSettings();
+      const contextInput = translationContextPolicy.forRequest(videoId, message);
       let usedModel = '';
       const translation = await U.translateText({
         apiKey: settings.apiKey,
         text: message.text,
-        title: message.title,
-        description: message.description,
+        title: contextInput.title,
+        description: contextInput.description,
+        minimalPrompt: contextInput.minimalPrompt,
         models: modelChainForVideo(videoId),
+        onContentSafety: function () {
+          translationContextPolicy.markContentSafety(videoId);
+        },
         onModelUsed: function (model) {
           usedModel = model;
           preferredModelByVideo.set(videoId, model);

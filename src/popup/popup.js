@@ -365,6 +365,7 @@
       const metaParts = [];
       if (e.code && e.code !== 'error') metaParts.push('code=' + e.code);
       if (e.status) metaParts.push('HTTP ' + e.status);
+      if (e.count > 1) metaParts.push('已合并连续 ' + e.count + ' 句同类错误');
       if (e.detail) metaParts.push(String(e.detail).replace(/\s+/g, ' ').slice(0, 300));
       if (metaParts.length) {
         const meta = document.createElement('div');

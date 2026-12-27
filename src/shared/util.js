@@ -133,6 +133,26 @@
     return { present: true, length: key.length, masked: masked };
   }
 
+  // 连续内容安全拦截只保留一条并累计次数/更新为最新句，避免 30+ 句错误刷屏。
+  function pushCoalescedError(list, entry, maxLen) {
+    const arr = Array.isArray(list) ? list : [];
+    const e = Object.assign({}, entry || {});
+    const code = e.code || 'error';
+    const last = arr.length ? arr[arr.length - 1] : null;
+    if (code === 'content_safety' && last && last.code === 'content_safety') {
+      last.count = (last.count || 1) + 1;
+      last.time = e.time != null ? e.time : Date.now();
+      if (e.message) last.message = e.message;
+      if (e.status != null) last.status = e.status;
+      if (e.detail != null) last.detail = e.detail;
+      return arr;
+    }
+    arr.push(e);
+    const limit = maxLen > 0 ? maxLen : 0;
+    if (limit && arr.length > limit) arr.splice(0, arr.length - limit);
+    return arr;
+  }
+
   function makeError(code, message, extra) {
     return Object.assign({ code: code || 'error', message: message || '未知错误' }, extra || {});
   }
@@ -164,6 +184,7 @@
     isEnglishLanguageCode: isEnglishLanguageCode,
     normalizeApiKey: normalizeApiKey,
     describeApiKey: describeApiKey,
+    pushCoalescedError: pushCoalescedError,
     makeError: makeError,
     formatDurationMs: formatDurationMs,
     nextLocalId: nextLocalId

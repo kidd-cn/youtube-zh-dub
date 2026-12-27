@@ -21,6 +21,8 @@
       this.rateLimitKind = extra && extra.rateLimitKind ? extra.rateLimitKind : '';
       // 该错误是“这个模型不可用”（404/模型不存在）：换下一个模型可能解决
       this.modelUnavailable = !!(extra && extra.modelUnavailable);
+      // 智谱内容安全拦截（HTTP 400）：可改用无上下文最小提示单独重试当前句一次
+      this.contentSafety = !!(extra && extra.contentSafety);
       // 回退链失败时已尝试过的模型列表
       this.triedModels = extra && Array.isArray(extra.triedModels) ? extra.triedModels.slice() : [];
     }
@@ -31,6 +33,17 @@
     const text = String(detail || '');
     return /余额不足|额度|欠费|余额|quota|insufficient|balance|billing|arrears/i.test(text) ||
       String(errorCode || '') === '1113';
+  }
+
+  // 智谱内容安全 400：与限流（429）、额度不足、模型不可用和其他参数 400 区分开。
+  function isContentSafetyErrorBody(detail, errorCode) {
+    const text = String(detail || '');
+    if (String(errorCode || '') === '1301') return true;
+    return /不安全或敏感内容|敏感内容|内容安全|违规内容|content[ _-]?safety|content[ _-]?moderation|sensitive content|unsafe content|inappropriate content/i.test(text);
+  }
+
+  function isContentSafetyError(err) {
+    return !!(err && (err.code === 'content_safety' || err.contentSafety));
   }
 
   // 400/404 body 中指向“该模型不存在/无权限”的特征：换下一个免费模型可能解决
@@ -55,6 +68,34 @@
     ].join('\n');
   }
 
+  // 按视频记住“内容安全拦截过”：之后该视频的翻译直接走最小提示、不携带共享标题/简介，
+  // 避免被拦截句或触发审核的元数据继续污染后续句子。也用于测试级联恢复。
+  function createVideoContextPolicy() {
+    const minimalVideos = new Map();
+    return {
+      isMinimal: function (videoId) {
+        return minimalVideos.has(String(videoId || 'unknown'));
+      },
+      markContentSafety: function (videoId) {
+        const id = String(videoId || 'unknown');
+        minimalVideos.delete(id);
+        minimalVideos.set(id, true);
+        while (minimalVideos.size > 50) {
+          const first = minimalVideos.keys().next().value;
+          minimalVideos.delete(first);
+        }
+      },
+      forRequest: function (videoId, message) {
+        const minimal = this.isMinimal(videoId);
+        return {
+          title: minimal ? '' : String((message && message.title) || ''),
+          description: minimal ? '' : String((message && message.description) || ''),
+          minimalPrompt: minimal
+        };
+      }
+    };
+  }
+
   function trimContext(title, description, maxLen) {
     const limit = maxLen != null ? maxLen : C.CONTEXT_DESC_CHARS;
     const t = U.truncate ? U.truncate(String(title || '').replace(/\s+/g, ' ').trim(), 200) : String(title || '').slice(0, 200);
@@ -62,7 +103,29 @@
     return { title: t, description: d };
   }
 
+  function translateMinimalSystemPrompt() {
+    return '你是一名专业的英译中口播翻译。把用户给出的英文字幕翻译成自然的简体中文口语，只输出中文译文本身，不要解释、总结、引号、括号、markdown 或英文原文。';
+  }
+
+  // 内容安全拦截后的隔离重试：不携带视频标题/简介、不含此前句或本次被拦截内容，
+  // 只发送当前一句及其最小翻译指令，避免共享上下文让后续句子继续被拦截。
+  function buildMinimalTranslationMessages(input) {
+    const user = [
+      '英文字幕：',
+      String(input.text || '').trim(),
+      '',
+      '请只输出这一句的中文口语译文：'
+    ].join('\n');
+    return [
+      { role: 'system', content: translateMinimalSystemPrompt() },
+      { role: 'user', content: user }
+    ];
+  }
+
   function buildTranslationMessages(input) {
+    if (input && (input.minimalPrompt || input.isolatedRetry)) {
+      return buildMinimalTranslationMessages(input);
+    }
     const ctx = trimContext(input.title, input.description);
     const user = [
       '视频标题：' + (ctx.title || '（未知）'),
@@ -135,6 +198,9 @@
     }
     if (status === 404) {
       return new GlmApiError('not_found', 'GLM API 接口或模型不存在（HTTP 404），请确认扩展版本与模型配置' + (detail ? '：' + detail : ''), { status: status, retryable: false, modelUnavailable: true, detail: detail });
+    }
+    if (status === 400 && isContentSafetyErrorBody(detail, upstreamErrorCode)) {
+      return new GlmApiError('content_safety', '智谱内容安全拦截（HTTP 400）：' + (detail || '输入或生成内容可能包含不安全或敏感内容'), { status: status, retryable: false, contentSafety: true, detail: detail });
     }
     if (status === 429) {
       if (isQuotaErrorBody(detail, upstreamErrorCode)) {
@@ -310,12 +376,42 @@
 
     const triedModels = [];
     let lastErr = null;
+    let lastAttemptedModel = '';
+    let contentSafetyNotified = false;
 
-    async function attemptModel(model) {
+    function notifyContentSafety(err) {
+      if (contentSafetyNotified) return;
+      contentSafetyNotified = true;
+      if (typeof input.onContentSafety !== 'function') return;
+      try { input.onContentSafety(err); } catch (e) { /* 回调失败不影响翻译结果 */ }
+    }
+
+    function notifyModelUsed(model) {
+      if (typeof input.onModelUsed !== 'function') return;
+      try { input.onModelUsed(model); } catch (e) { /* 诊断回调不影响结果 */ }
+    }
+
+    function contentSafetySkippedError(err, isolatedRetryFailed) {
+      const detail = (err && err.detail) ? '：' + err.detail : '';
+      const prefix = isolatedRetryFailed
+        ? '智谱内容安全拦截（HTTP 400）：无上下文最小提示重试仍被拦截，已仅跳过当前句'
+        : '智谱内容安全拦截（HTTP 400）：无上下文最小提示仍被拦截，已仅跳过当前句';
+      return new GlmApiError('content_safety', prefix + detail, {
+        status: (err && err.status) || 400,
+        retryable: false,
+        detail: (err && err.detail) || '',
+        contentSafety: true
+      });
+    }
+
+    async function attemptModel(model, minimalPrompt) {
+      lastAttemptedModel = model;
+      const useMinimal = !!(minimalPrompt || input.minimalPrompt);
       const requestBody = buildTranslationRequestBody({
         text: input.text,
-        title: input.title,
-        description: input.description,
+        title: useMinimal ? '' : input.title,
+        description: useMinimal ? '' : input.description,
+        minimalPrompt: useMinimal,
         model: model
       });
       return withRetries(async function () {
@@ -342,28 +438,30 @@
           return translation;
         })(), timeoutMs, 'GLM 翻译请求');
       }, {
-        retryCount: input.retryCount,
+        // 隔离重试严格只发 1 次请求；内容安全 400 与模型限流 429 都不在同模型等待重试。
+        retryCount: useMinimal ? 0 : input.retryCount,
         baseDelayMs: input.baseDelayMs,
         sleepFn: sleepFn,
-        // 模型限流 429 不在同模型上等待重试：直接抛给回退链换下一个免费模型（保住首句 ≤2s）
-        shouldRetry: function (err) { return (!err || err.retryable !== false) && !isModelBusyError(err); },
+        shouldRetry: function (err) {
+          if (isContentSafetyError(err)) return false;
+          return (!err || err.retryable !== false) && !isModelBusyError(err);
+        },
         onRetry: input.onRetry
       });
     }
 
-    async function runChain() {
+    async function runChain(minimalPrompt) {
       for (let pass = 0; pass <= chainRetryCount; pass++) {
         for (let i = 0; i < chain.length; i++) {
           const model = chain[i];
           if (triedModels.indexOf(model) < 0) triedModels.push(model);
           try {
-            const result = await attemptModel(model);
-            if (typeof input.onModelUsed === 'function') {
-              try { input.onModelUsed(model); } catch (e) { /* 诊断回调不影响结果 */ }
-            }
+            const result = await attemptModel(model, minimalPrompt);
+            notifyModelUsed(model);
             return result;
           } catch (err) {
             lastErr = err;
+            if (isContentSafetyError(err)) throw err;            // 内容安全 400：不换模型/不整链重试
             if (isModelBusyError(err)) continue;                 // 429 模型限流 → 立即换下一个免费模型
             if (err && err.modelUnavailable) continue;           // 模型不存在/不可用 → 换下一个免费模型
             if (!err || err.retryable !== false) continue;       // 5xx/超时/网络（同模型重试已用尽）→ 换模型
@@ -376,8 +474,32 @@
       throw modelChainFailureError(lastErr, triedModels);
     }
 
+    async function translateWithContentSafetyIsolation() {
+      try {
+        return await runChain(!!input.minimalPrompt);
+      } catch (err) {
+        if (!isContentSafetyError(err)) throw err;
+        notifyContentSafety(err);
+        // 视频级恢复由调用方（service worker）记住并让后续句子直接走无上下文最小提示，
+        // 防止被拦截句/共享标题简介继续污染下一句。当前句先隔离重试一次。
+        if (input.minimalPrompt) throw contentSafetySkippedError(err, false);
+        const model = lastAttemptedModel || chain[0];
+        try {
+          const isolatedResult = await attemptModel(model, true);
+          notifyModelUsed(model);
+          return isolatedResult;
+        } catch (isolatedErr) {
+          if (isContentSafetyError(isolatedErr)) {
+            notifyContentSafety(isolatedErr);
+            throw contentSafetySkippedError(isolatedErr, true);
+          }
+          throw isolatedErr; // 隔离重试已只发 1 次；其他错误同样仅跳过当前句，不再循环
+        }
+      }
+    }
+
     // 整链预算上限：避免病态网络下无限拉长（健康路径只有 1 次请求，仍满足首句 ≤2s）
-    const result = await withHardTimeout(runChain(), chainTimeoutMs, 'GLM 翻译回退链');
+    const result = await withHardTimeout(translateWithContentSafetyIsolation(), chainTimeoutMs, 'GLM 翻译回退链');
     return result;
   }
 
@@ -467,12 +589,17 @@
     GlmApiError: GlmApiError,
     authError: authError,
     translateSystemPrompt: translateSystemPrompt,
+    translateMinimalSystemPrompt: translateMinimalSystemPrompt,
     trimContext: trimContext,
+    buildMinimalTranslationMessages: buildMinimalTranslationMessages,
     buildTranslationMessages: buildTranslationMessages,
     buildTranslationRequestBody: buildTranslationRequestBody,
+    createVideoContextPolicy: createVideoContextPolicy,
     modelSupportsThinkingControl: modelSupportsThinkingControl,
     parseTranslationResponse: parseTranslationResponse,
     classifyHttpError: classifyHttpError,
+    isContentSafetyErrorBody: isContentSafetyErrorBody,
+    isContentSafetyError: isContentSafetyError,
     fetchWithTimeout: fetchWithTimeout,
     withHardTimeout: withHardTimeout,
     withRetries: withRetries,
