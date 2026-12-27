@@ -530,6 +530,20 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     });
   }
 
+  // 本地语音克隆引擎健康检查：offscreen 发起回环 fetch（与 /tts 合成同一传输环境）。
+  // running:false 是查询成功的结果（服务未启动），只有路由本身失败才 ok:false。
+  if (type === M.TTS_LOCAL_HEALTH) {
+    return respondAsync(sendResponse, async function () {
+      const res = await sendToOffscreen({
+        type: M.OFFSCREEN_TTS_LOCAL_HEALTH,
+        endpoint: message.endpoint
+      });
+      return res || { ok: false, error: '空响应' };
+    }, function (err) {
+      return { ok: false, error: serializeError(err) };
+    });
+  }
+
   if (type === M.START_ASR || type === M.START_ASR_WITH_STREAM) {
     return respondAsync(sendResponse, async function () {
       const tabId = senderTabId != null ? senderTabId : message.tabId;
@@ -600,6 +614,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
           azureSpeechKey: settings.azureSpeechKey,
           azureRegion: settings.azureRegion,
           azureVoiceName: settings.azureVoiceName,
+          localEndpoint: settings.localEndpoint, localRefAudio: settings.localRefAudio, localRefText: settings.localRefText, localVoiceName: settings.localVoiceName,
           voiceName: settings.voiceName
         }
       };
@@ -651,6 +666,7 @@ chrome.storage.onChanged.addListener(function (changes, areaName) {
         azureSpeechKey: settings.azureSpeechKey,
         azureRegion: settings.azureRegion,
         azureVoiceName: settings.azureVoiceName,
+        localEndpoint: settings.localEndpoint, localRefAudio: settings.localRefAudio, localRefText: settings.localRefText, localVoiceName: settings.localVoiceName,
         voiceName: settings.voiceName
       }
     });

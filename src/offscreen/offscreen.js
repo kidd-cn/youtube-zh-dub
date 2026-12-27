@@ -253,6 +253,21 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Local voice-clone engine health check: queried from here so it uses the same
+  // loopback fetch environment as /tts synthesis. running:false is a successful
+  // query result (service not running / not ready), not a transport error.
+  // ---------------------------------------------------------------------------
+  const LOCAL_HEALTH_TIMEOUT_MS = 2500;
+
+  function localHealthErrorText(err) {
+    if (err && err.name === 'AbortError') return '连接超时（2.5 秒），请确认本地引擎已启动';
+    const msg = String((err && err.message) || err || '');
+    if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) return '无法连接本地引擎，请确认本地服务已启动';
+    if (/JSON|Unexpected token/i.test(msg)) return '本地引擎响应不是合法 JSON';
+    return msg || '未知错误';
+  }
+
+  // ---------------------------------------------------------------------------
   // Message handler
   // ---------------------------------------------------------------------------
   chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
@@ -332,6 +347,52 @@
             source: 'static',
             error: (e && e.message) || String(e)
           });
+        }
+      })();
+      return true;
+    }
+
+    if (type === M.OFFSCREEN_TTS_LOCAL_HEALTH) {
+      (async function () {
+        let endpoint = '';
+        let timer = null;
+        try {
+          await bootSettingsPromise;
+          const settings = Y.normalizeTtsSettings(Object.assign({}, ttsManager.settings, {
+            localEndpoint: msg.endpoint || ttsManager.settings.localEndpoint
+          }));
+          endpoint = settings.localEndpoint;
+          if (!providerFetch) throw new Error('当前环境不支持网络请求');
+          const controller = new AbortController();
+          timer = setTimeout(function () { controller.abort(); }, LOCAL_HEALTH_TIMEOUT_MS);
+          const res = await providerFetch(endpoint + '/health', { method: 'GET', signal: controller.signal });
+          if (!res || !res.ok) {
+            sendResponse({
+              ok: true,
+              running: false,
+              modelLoaded: false,
+              endpoint: endpoint,
+              error: '本地引擎 HTTP ' + ((res && res.status) || '错误')
+            });
+            return;
+          }
+          const data = await res.json();
+          sendResponse({
+            ok: true,
+            running: !!(data && data.ok !== false),
+            modelLoaded: !!(data && data.model_loaded),
+            endpoint: endpoint
+          });
+        } catch (e) {
+          sendResponse({
+            ok: true,
+            running: false,
+            modelLoaded: false,
+            endpoint: endpoint,
+            error: localHealthErrorText(e)
+          });
+        } finally {
+          if (timer != null) clearTimeout(timer);
         }
       })();
       return true;
