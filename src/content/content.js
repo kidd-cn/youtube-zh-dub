@@ -51,6 +51,16 @@
   let currentData = null;
   let dataLoaded = false;
   let adActive = false;
+  // Last trusted main-video duration. Ad creatives reuse the same <video> element with a
+  // different source, so a duration that mismatches this value means the element is still
+  // playing the ad and its currentTime must not reach the scheduler.
+  let contentDuration = NaN;
+  // Consecutive ticks with a mismatched duration while no ad signal is present. Ad tails
+  // resolve in well under a second; a mismatch that outlives this counter means our learned
+  // duration went stale (e.g. the extension loaded during an ad) and must be re-learned.
+  let durMismatchTicks = 0;
+  let playerAdObserver = null;
+  let observedAdPlayer = null;
 
   let videoEl = null;
   let playerEl = null;
@@ -655,12 +665,11 @@
   // ---------------------------------------------------------------------------
   function resetSchedulerPlaybackState() {
     if (!scheduler) return;
-    const t = videoEl ? videoEl.currentTime : 0;
     scheduler.setBaseRate(settings.baseRate);
-    scheduler.setPlaybackRate(videoEl ? videoEl.playbackRate : 1);
-    scheduler.setTime(t);
+    scheduler.setAdActive(adActive); // arm the ad guard before any time can reach the scheduler
+    const t = mainVideoAnchorTime();
+    if (t != null) scheduler.setTime(t);
     scheduler.setPaused(!!(videoEl && videoEl.paused));
-    scheduler.setAdActive(adActive);
     scheduler.setPlaybackRate(videoEl ? videoEl.playbackRate : 1);
   }
 
@@ -683,9 +692,10 @@
       scheduler.setMode(MODE.CAPTIONS);
       scheduler.setBaseRate(settings.baseRate);
       scheduler.setPlaybackRate(videoEl ? videoEl.playbackRate : 1);
-      scheduler.setTime(videoEl ? videoEl.currentTime : 0);
+      scheduler.setAdActive(adActive); // arm the ad guard before any time can reach the scheduler
+      const t = mainVideoAnchorTime();
+      if (t != null) scheduler.setTime(t);
       scheduler.setPaused(!!(videoEl && videoEl.paused));
-      scheduler.setAdActive(adActive);
       scheduler.loadUnits(units);
       scheduler.setActive(true);
     }
@@ -1024,9 +1034,10 @@
       scheduler.setMode(MODE.ASR);
       scheduler.setBaseRate(settings.baseRate);
       scheduler.setPlaybackRate(videoEl ? videoEl.playbackRate : 1);
-      scheduler.setTime(videoEl ? videoEl.currentTime : 0);
+      scheduler.setAdActive(adActive); // arm the ad guard before any time can reach the scheduler
+      const t = mainVideoAnchorTime();
+      if (t != null) scheduler.setTime(t);
       scheduler.setPaused(!!(videoEl && videoEl.paused));
-      scheduler.setAdActive(adActive);
       scheduler.setManualOriginal(false);
       if (!scheduler.active) scheduler.setActive(true);
     }
@@ -1163,7 +1174,8 @@
     const text = Y.normalizeWhitespace(msg.text || '');
     if (!text) return;
 
-    const now = videoEl ? videoEl.currentTime : 0;
+    const now = trustedMainTime();
+    if (now == null) return; // ad (or ad-tail) clock: the stale chunk must not poison the timeline
     const rate = Math.max(0.25, Number(msg.rate) || 1);
     // Offscreen timestamps are wall-clock ms; scale by playbackRate to get media duration.
     const durationSec = Math.max(0.6, Math.min(30, ((Number(msg.durationMs) || 1000) / 1000) * rate));
@@ -1193,6 +1205,59 @@
     return p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting');
   }
 
+  // The main-video currentTime, but only when the media element is provably on the content
+  // source. While an ad is showing (or its source is still loaded right after the ad signal
+  // clears) the element's clock belongs to the ad, and feeding it to the scheduler is what
+  // permanently desynced dubbing after ads. Returns null when the time is not trustworthy.
+  function trustedMainTime() {
+    if (!videoEl || adActive) return null;
+    const dur = Number(videoEl.duration);
+    if (!Number.isFinite(dur) || dur <= 0) return null;
+    if (Number.isFinite(contentDuration) && Math.abs(dur - contentDuration) > 0.5) {
+      durMismatchTicks += 1;
+      if (durMismatchTicks > 16) {
+        // No ad signal but the element keeps reporting another duration for seconds:
+        // our learned content duration is stale (e.g. loaded mid-ad), re-learn it.
+        contentDuration = dur;
+        durMismatchTicks = 0;
+      }
+      return null;
+    }
+    durMismatchTicks = 0;
+    contentDuration = dur;
+    return videoEl.currentTime;
+  }
+
+  // Best-known main-video time for (re)anchoring the scheduler. Unlike trustedMainTime this
+  // falls back to the raw element time when metadata is still loading (duration NaN, so the
+  // clock cannot be an ad yet), and returns null only when the element is on an ad source.
+  function mainVideoAnchorTime() {
+    if (!videoEl) return 0;
+    const tt = trustedMainTime();
+    if (tt != null) return tt;
+    const dur = Number(videoEl.duration);
+    if (!Number.isFinite(dur) || dur <= 0) return videoEl.currentTime;
+    return null;
+  }
+
+  // Fast ad signal: the player toggles `ad-showing`/`ad-interrupting` on #movie_player the
+  // moment an ad starts/ends. A class-attribute observer catches the transition immediately,
+  // while the 250ms tickLoop poll below stays as the fallback if the observer misses it.
+  function ensurePlayerAdObserver() {
+    const p = playerEl;
+    if (!p) return;
+    if (observedAdPlayer === p) return;
+    if (!playerAdObserver) {
+      playerAdObserver = new MutationObserver(function () {
+        const ad = isAdShowing();
+        if (ad !== adActive) setAdActive(ad);
+      });
+    }
+    playerAdObserver.disconnect();
+    playerAdObserver.observe(p, { attributes: true, attributeFilter: ['class'] });
+    observedAdPlayer = p;
+  }
+
   function setAdActive(next) {
     const n = !!next;
     if (n === adActive) {
@@ -1209,8 +1274,18 @@
       broadcastState();
       return;
     }
-    // Ad finished.
-    if (scheduler) scheduler.setAdActive(false);
+    // Ad finished: re-anchor the scheduler to the main-video timeline and reconcile the
+    // pause state explicitly (ad playback fires pause/play events we must not trust).
+    // If the element is still on the ad source (trustedMainTime null) the scheduler keeps
+    // its last trusted time and stays paused; the restore's play/seeked/timeupdate events
+    // then re-anchor and resume from the sentence covering the content position.
+    if (scheduler) {
+      const tt = trustedMainTime();
+      scheduler.setAdActive(false, {
+        time: tt != null ? tt : undefined,
+        paused: !!(videoEl && videoEl.paused)
+      });
+    }
     applyMuteState();
     if (state.mode === MODE.ASR && state.totalEnabled && !state.manualOriginal && !state.fatal && !state.nonEnglish) {
       startAsr(); // restart capture (auto attempt; may need popup grant again)
@@ -1250,6 +1325,8 @@
     state.userMuted = userMuted;
     adActive = isAdShowing();
     state.adActive = adActive;
+    contentDuration = NaN;
+    durMismatchTicks = 0;
     currentData = null;
     dataLoaded = false;
     lastButtonSig = '';
@@ -1318,7 +1395,9 @@
     });
     v.addEventListener('seeking', function (ev) {
       if (ev.target !== videoEl) return;
-      if (scheduler) scheduler.seeked(v.currentTime);
+      const tt = trustedMainTime();
+      if (tt == null) return; // ad-source seeking is not a content seek
+      if (scheduler) scheduler.seeked(tt);
       if (state.mode === MODE.ASR) {
         // ASR units are anchored to wall-clock arrival; clear them and restart from the new position.
         if (scheduler) scheduler.loadUnits([]);
@@ -1330,7 +1409,9 @@
     });
     v.addEventListener('seeked', function (ev) {
       if (ev.target !== videoEl) return;
-      if (scheduler) scheduler.seeked(v.currentTime);
+      const tt = trustedMainTime();
+      if (tt == null) return; // ad-source seeking is not a content seek
+      if (scheduler) scheduler.seeked(tt);
       syncAsrCaptureWithPlayback();
       broadcastState();
     });
@@ -1341,11 +1422,13 @@
     });
     v.addEventListener('timeupdate', function (ev) {
       if (ev.target !== videoEl) return;
-      if (scheduler) scheduler.setTime(v.currentTime);
+      const tt = trustedMainTime();
+      if (tt != null && scheduler) scheduler.setTime(tt);
     });
     v.addEventListener('ended', function (ev) {
       if (ev.target !== videoEl) return;
-      if (scheduler) scheduler.seeked(v.duration || v.currentTime);
+      const tt = trustedMainTime();
+      if (tt != null && scheduler) scheduler.seeked(v.duration || tt);
       if (state.mode === MODE.ASR && asr.started && asr.captureId) sendAsrSetActive(false);
       broadcastState();
     });
@@ -1353,7 +1436,10 @@
 
   function ensureVideoElement() {
     const p = document.querySelector('#movie_player') || document.getElementById('movie_player');
-    if (p) playerEl = p;
+    if (p) {
+      playerEl = p;
+      ensurePlayerAdObserver();
+    }
     const v = document.querySelector('#movie_player video.html5-main-video') || document.querySelector('video');
     if (v && v !== videoEl) {
       videoEl = v;
@@ -1372,7 +1458,14 @@
     if (videoEl && state.videoId && scheduler) {
       const pr = Number(videoEl.playbackRate) || 1;
       if (scheduler.playbackRate !== pr) scheduler.setPlaybackRate(pr);
-      if (!state.fatal) scheduler.setTime(videoEl.currentTime);
+      if (!state.fatal) {
+        const tt = trustedMainTime();
+        if (tt != null) scheduler.setTime(tt);
+        // Safety net for play/pause events lost to a mid-ad element swap. No-op whenever the
+        // scheduler already agrees with the element; the scheduler's own ad guard covers the
+        // ad window, where the element's pause state does not belong to the main video.
+        scheduler.setPaused(!!videoEl.paused);
+      }
     }
     updateControlButton();
   }
@@ -1412,7 +1505,8 @@
       }
     }
     if (prev.baseRate !== settings.baseRate && scheduler && videoEl) {
-      scheduler.setTime(videoEl.currentTime);
+      const tt = trustedMainTime();
+      if (tt != null) scheduler.setTime(tt);
     }
   }
 

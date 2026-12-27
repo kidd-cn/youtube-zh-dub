@@ -171,12 +171,17 @@
     }
 
     setTime(t, options) {
+      // During an ad the media element's currentTime is the ad clock, not the main video.
+      // Ignore it so the ad timeline can never poison the scheduler; setAdActive(false, { time })
+      // re-anchors to the main video after the ad.
+      if (this.adActive) return;
       if (Number.isFinite(Number(t))) this.videoTime = Number(t);
       if (options && options.seeked) this.seeked(this.videoTime);
       else this.tick();
     }
 
     seeked(t) {
+      if (this.adActive) return;
       if (Number.isFinite(Number(t))) this.videoTime = Number(t);
       this._cancel('seek');
       this.lastFinishedIndex = -1;
@@ -184,6 +189,9 @@
     }
 
     setPaused(paused) {
+      // Ad playback emits pause/play events on the shared <video>; main-video pause state is
+      // synchronized explicitly when the ad ends, so ignore ad-time playback events here.
+      if (this.adActive) return;
       const next = !!paused;
       if (next === this.paused) return;
       this.paused = next;
@@ -193,38 +201,39 @@
           this.callbacks.onPause();
         }
       } else {
-        if (this.speaking && this.ttsPaused && !this.adActive) {
+        if (this.speaking && this.ttsPaused) {
           this.ttsPaused = false;
           this.pausedForAd = false;
           this.callbacks.onResume();
-        } else if (!this.speaking && !this.adActive && !this.manualOriginal) {
+        } else if (!this.speaking && !this.manualOriginal) {
           this.tick();
         }
       }
     }
 
-    setAdActive(ad) {
+    setAdActive(ad, options) {
       const next = !!ad;
-      if (next === this.adActive) return;
-      this.adActive = next;
+      const opts = options || {};
       if (next) {
-        if (this.speaking && !this.ttsPaused) {
-          this.ttsPaused = true;
-          this.pausedForAd = true;
-          this.callbacks.onPause();
-        } else if (this.speaking) {
-          this.pausedForAd = true;
-        }
-      } else {
-        if (this.speaking && this.ttsPaused && this.pausedForAd && !this.paused) {
-          this.ttsPaused = false;
-          this.pausedForAd = false;
-          this.callbacks.onResume();
-        } else {
-          this.pausedForAd = false;
-          if (!this._isSuspended()) this.tick();
-        }
+        // Entering an ad: cancel any active utterance immediately (never keep a paused utterance
+        // across the ad) and suppress scheduling until setAdActive(false). Nothing can start
+        // speaking while adActive, so repeated entries are no-ops.
+        if (this.adActive) return;
+        this.adActive = true;
+        this._cancel('ad');
+        return;
       }
+      const wasAd = this.adActive;
+      this.adActive = false;
+      const hasSync = opts.time != null || opts.paused != null;
+      if (!wasAd && !hasSync) return;
+      // Leaving an ad: re-anchor to the main video timeline and reconcile paused state before
+      // picking a fresh sentence. The pre-ad utterance is always restarted, never resumed.
+      if (opts.time != null && Number.isFinite(Number(opts.time))) this.videoTime = Number(opts.time);
+      if (opts.paused != null) this.paused = !!opts.paused;
+      this.ttsPaused = false;
+      this.pausedForAd = false;
+      if (!this._isSuspended()) this.tick();
     }
 
     setManualOriginal(original) {

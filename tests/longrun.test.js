@@ -171,20 +171,22 @@ test('20 cycles of pause/seek/original/ad keep scheduler state correct', () => {
     assert.equal(scheduler.speaking, true, 'switching back resumes current sentence');
     assert.equal(scheduler.speakingIndex, unitIdx);
 
-    // Ad pauses, restore original semantics, then resumes the same utterance.
+    // Ad entry cancels the utterance, ad-time events are ignored, exit re-anchors.
     const beforeStop = counts.stop;
     scheduler.setAdActive(true);
-    assert.equal(scheduler.ttsPaused, true);
-    assert.equal(scheduler.speaking, true);
+    assert.equal(scheduler.speaking, false, 'ad entry cancels the current utterance');
     const duringAd = counts.speak;
     scheduler.setTime(target + 1.5);
-    assert.equal(scheduler.speaking, true);
+    scheduler.seeked(target + 2.5);
+    scheduler.setPaused(true);
+    scheduler.setPaused(false);
+    assert.equal(scheduler.videoTime, target + 1.0, 'ad-time events cannot move the timeline');
+    assert.equal(scheduler.paused, false);
     assert.equal(counts.speak, duringAd, 'no new speak during ad');
     scheduler.setAdActive(false);
-    assert.equal(scheduler.ttsPaused, false);
-    assert.equal(scheduler.speaking, true);
+    assert.equal(scheduler.speaking, true, 'ad exit resumes from the kept content position');
     assert.equal(scheduler.speakingIndex, unitIdx);
-    assert.equal(counts.stop, beforeStop, 'ad should pause/resume not cancel');
+    assert.equal(counts.stop, beforeStop + 1, 'ad entry cancelled the utterance exactly once');
 
     scheduler.ttsEnded(unitIdx, true);
     assert.equal(scheduler.speaking, false);

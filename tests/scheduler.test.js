@@ -228,41 +228,181 @@ test('seek cancels immediately and restarts from the new position', () => {
   assert.equal(h2.scheduler.speaking, false);
 });
 
-test('ads pause/resume speech and suspend scheduling until ad ends', () => {
+test('ad start cancels current speech and ad-time media events are ignored', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
+  s.setTime(0);
+  s.setActive(true);
+  assert.deepEqual(events, [{ type: 'speak', index: 0, rate: 1 }]);
+  s.setAdActive(true);
+  assert.deepEqual(events, [
+    { type: 'speak', index: 0, rate: 1 },
+    { type: 'stop', reason: 'ad' }
+  ]);
+  assert.equal(s.speaking, false);
+  // The shared <video> element now plays the ad: its time and playback events must not
+  // reach the scheduler (that poisoning is what used to break resume after the ad).
+  s.setTime(30);
+  s.seeked(12);
+  s.setPaused(true);
+  s.setPaused(false);
+  assert.equal(s.videoTime, 0);
+  assert.equal(s.paused, false);
+  assert.equal(events.length, 2);
+  s.setAdActive(true); // repeated entry while already in an ad is a no-op
+  assert.equal(events.length, 2);
+});
+
+test('ad end re-anchors to the given time and speaks the sentence covering it', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
+  s.setTime(1.5);
+  s.setActive(true);
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0]);
+  s.setAdActive(true); // interrupted mid-sentence: cancelled, never paused across the ad
+  assert.deepEqual(events.filter((e) => e.type === 'pause' || e.type === 'resume'), []);
+  s.setAdActive(false, { time: 4.5 });
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0, 1]);
+  assert.equal(s.speakingIndex, 1);
+  assert.equal(s.lastFinishedIndex, -1); // the cancelled pre-ad sentence was never finished
+});
+
+test('ad end without a time keeps the last trusted position and re-speaks the interrupted sentence', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
+  s.setTime(1);
+  s.setActive(true);
+  s.setAdActive(true);
+  s.setAdActive(false);
+  assert.equal(s.videoTime, 1);
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0, 0]);
+});
+
+test('video paused before the ad stays paused after the ad ends', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
+  s.setTime(0);
+  s.setActive(true);
+  s.setPaused(true);
+  s.setAdActive(true);
+  s.setAdActive(false, { time: 4.5, paused: true });
+  assert.equal(s.paused, true);
+  assert.equal(s.videoTime, 4.5);
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0]);
+  // User presses play after the ad: dubbing resumes from the anchored position.
+  s.setPaused(false);
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0, 1]);
+});
+
+test('pause/play during an ad is ignored; the ad-end sync restores the real pause state', () => {
   const { scheduler: s, events } = harness([
     [0, 3], [4, 7]
   ]);
   s.setTime(0);
   s.setActive(true);
   s.setAdActive(true);
-  s.setTime(4.2);
-  s.setAdActive(false);
-  assert.deepEqual(events, [
-    { type: 'speak', index: 0, rate: 1 },
-    { type: 'pause' },
-    { type: 'resume' }
-  ]);
-  // When ad ends and old utterance was not speaking, scheduling resumes at current time.
-  const h2 = harness([[4, 7]]);
-  h2.scheduler.setTime(0);
-  h2.scheduler.setActive(true);
-  h2.scheduler.setAdActive(true);
-  h2.scheduler.setTime(4.1);
-  assert.equal(h2.events.filter((e) => e.type === 'speak').length, 0);
-  h2.scheduler.setAdActive(false);
-  assert.deepEqual(h2.events.filter((e) => e.type === 'speak').map((e) => e.index), [0]);
+  s.setPaused(true); // the ad's pause event must not touch the dubbing state machine
+  assert.equal(s.paused, false);
+  s.setPaused(false);
+  assert.equal(s.paused, false);
+  s.setAdActive(false, { time: 1.5, paused: true });
+  assert.equal(s.paused, true);
+  assert.equal(events.filter((e) => e.type === 'speak').length, 1);
+  s.setPaused(false); // user resumes after the ad
+  assert.equal(s.speakingIndex, 0);
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0, 0]);
 });
 
-test('ad + video pause interplay does not resume while still paused', () => {
-  const { scheduler: s, events } = harness([[0, 5]]);
+test('consecutive ads keep scheduling suspended until the last ad ends', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
   s.setTime(0);
   s.setActive(true);
-  s.setPaused(true); // pause first
   s.setAdActive(true);
+  s.setAdActive(false, { time: 1 }); // ad 1 done -> dubbing resumes at the content position
+  s.setAdActive(true);               // ad 2 begins immediately
+  s.setTime(20);
+  s.seeked(9);
+  assert.equal(s.videoTime, 1);
+  s.setAdActive(false, { time: 1.5 }); // ad 2 done
+  assert.equal(s.videoTime, 1.5);
+  assert.equal(s.speaking, true);
+  assert.equal(s.speakingIndex, 0);
+});
+
+test('skipping an ad resumes immediately from the re-anchored time', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
+  s.setTime(2);
+  s.setActive(true);
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0]);
+  s.setAdActive(true);
+  s.setAdActive(false, { time: 4.2 }); // no further media events needed
+  assert.equal(s.speakingIndex, 1);
+  assert.equal(events.filter((e) => e.type === 'speak').length, 2);
+});
+
+test('translations landing during an ad do not speak until the ad ends', () => {
+  const { scheduler: s, events } = harness([
+    [0, 2, 'a', 'new', ''], [2.5, 5, 'b', 'new', '']
+  ]);
+  s.setTime(0);
+  s.setActive(true);
+  assert.equal(events.filter((e) => e.type === 'speak').length, 0);
+  s.setAdActive(true);
+  s.markUnit(0, 'ready', '第一句译文');
+  assert.equal(events.filter((e) => e.type === 'speak').length, 0);
+  s.setAdActive(false, { time: 0.5 });
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0]);
+});
+
+test('a stale ttsEnded for the cancelled utterance cannot finish or resume during the ad', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
+  s.setTime(0);
+  s.setActive(true);
+  s.setAdActive(true);
+  s.ttsEnded(0, true); // late TTS 'end' event for the utterance cancelled at ad start
+  assert.equal(s.speaking, false);
+  assert.equal(s.lastFinishedIndex, -1);
+  assert.equal(events.filter((e) => e.type === 'speak').length, 1);
+  s.setAdActive(false, { time: 0.5 });
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0, 0]);
+});
+
+test('seeked during an ad is ignored; the post-ad re-anchor resumes the right sentence', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
+  s.setTime(0);
+  s.setActive(true);
+  s.seeked(4.2);
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0, 1]);
+  s.setAdActive(true);
+  s.seeked(9);
+  assert.equal(s.videoTime, 4.2);
+  s.setAdActive(false, { time: 4.4 });
+  assert.equal(s.speakingIndex, 1);
+});
+
+test('no-ad regression: setAdActive(false) without an ad never disturbs playback', () => {
+  const { scheduler: s, events } = harness([
+    [0, 3], [4, 7]
+  ]);
+  s.setTime(0);
+  s.setActive(true);
   s.setAdActive(false);
-  assert.equal(events.filter((e) => e.type === 'resume').length, 0);
-  s.setPaused(false);
-  assert.equal(events.filter((e) => e.type === 'resume').length, 1);
+  s.setAdActive(false, { time: 0.5 });
+  assert.equal(s.videoTime, 0.5);
+  s.setTime(4.1);
+  assert.deepEqual(events.filter((e) => e.type === 'speak').map((e) => e.index), [0, 1]);
 });
 
 test('manual original is sticky, stops TTS, and switching back resumes from current position', () => {
