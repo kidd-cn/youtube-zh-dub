@@ -5,6 +5,7 @@ Task 4 之前测试用 FakeEngine）。职责边界：只有 HTTP、校验与串
 """
 
 import base64
+import logging
 import threading
 from io import BytesIO
 from typing import Any, Dict
@@ -13,6 +14,8 @@ import soundfile as sf
 from fastapi import Body, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+
+logger = logging.getLogger(__name__)
 
 # 校验边界（brief 逐字规定）
 MIN_REF_SEC = 3.0
@@ -116,6 +119,7 @@ def create_app(engine) -> FastAPI:
                     ref_text=ref_text,
                 )
         except Exception:  # 引擎任何失败都转成 500，不让连接悬挂
+            logger.exception("引擎合成失败，已返回 500")
             return JSONResponse(
                 {"ok": False, "error": "合成失败，服务内部错误"},
                 status_code=500,

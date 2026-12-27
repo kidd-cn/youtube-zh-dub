@@ -955,7 +955,7 @@
       if (pref) {
         synth = Promise.resolve(pref.promise).then(function (blob) {
           if (blob) return blob;
-          throw ttsError('timeout', pref.error || '预合成失败');
+          throw ttsError(pref.errorCode || 'timeout', pref.error || '预合成失败');
         });
       } else {
         const remaining = Math.max(50, timeoutMs - (Date.now() - startedAt));
@@ -1093,13 +1093,16 @@
         text: text,
         rate: rate,
         voice: voice,
-        error: ''
+        error: '',
+        errorCode: ''
       };
       const promise = synthesizeNaturalTts(provider, this.settings, {
         text: text,
         rate: rate,
         voiceName: voice
       }, { fetchFn: this.fetchFn, timeoutMs: provider === 'local' ? this.localTimeoutMs(text) : this.firstAudioTimeoutMs }).catch((err) => {
+        // 保留原始错误码：消费端据此分类（如 network→粘性、timeout→local 非粘性），不能一律按 timeout 处理。
+        record.errorCode = (err && err.code) || '';
         record.error = this._reasonFromError(err);
         return null;
       });

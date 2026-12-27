@@ -424,6 +424,7 @@ h1 {
 .key-status.ok { color: var(--ok); }
 .key-status.warn { color: var(--warn); }
 .key-status.err { color: var(--accent); }
+.key-status.muted { color: var(--muted); }
 
 .rate-value {
   font-variant-numeric: tabular-nums;

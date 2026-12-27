@@ -15,6 +15,8 @@
   let backgroundInfo = null;
 
   const NATURAL_PROVIDERS = ['minimax', 'doubao', 'zhipu', 'azure', 'local'];
+  // 参考文字稿长度上限；与服务端 local_service/app.py MAX_REF_TEXT_CHARS 一致
+  const LOCAL_REF_TEXT_MAX_CHARS = 500;
   const PROVIDER_LABELS = {
     auto: '自动',
     minimax: 'MiniMax',
@@ -631,7 +633,10 @@
       return;
     }
     const detail = localHealthErrorText(resp && resp.error);
-    el.className = 'key-status err';
+    // 未手动选本地且未配置参考音频时，「服务未运行」只作灰显信息、不作报错渲染
+    // （spec 目标 4：未 opt-in 用户不出现报错噪音）；选中或已配置时维持原三态渲染。
+    const optedIn = (settings.ttsProvider || 'auto') === 'local' || configuredProviderIds().indexOf('local') >= 0;
+    el.className = optedIn ? 'key-status err' : 'key-status muted';
     el.textContent = '服务未运行：请在仓库 local-service/ 目录运行 ./run.sh' + (detail ? '（' + detail + '）' : '');
   }
 
@@ -808,9 +813,15 @@
         settings = await saveSettings({ zhipuApiKey: $('input-zhipu-key').value.trim() });
       } else if (provider === 'local') {
         const typedEndpoint = $('input-local-endpoint').value.trim();
+        const typedRefText = $('textarea-local-reftext').value.trim();
+        if (typedRefText.length > LOCAL_REF_TEXT_MAX_CHARS) {
+          // 超限不保存：否则服务端每次 /tts 都 400，触发粘性降级
+          showNote($('local-ref-note'), '文字稿过长（上限 ' + LOCAL_REF_TEXT_MAX_CHARS + ' 字）', true);
+          return;
+        }
         settings = await saveSettings({
           localEndpoint: typedEndpoint,
-          localRefText: $('textarea-local-reftext').value.trim()
+          localRefText: typedRefText
         });
         // 复用共享校验：仅当 typedEndpoint 非法时 code 为 invalid_config
         // （refAudio/refText 用占位值跳过必填检查；saveSettings 内部已把非法地址回退为默认值）。
@@ -876,6 +887,12 @@
           return;
         }
         const refText = String($('textarea-local-reftext').value || '').trim() || String(settings.localRefText || '').trim();
+        if (refText.length > LOCAL_REF_TEXT_MAX_CHARS) {
+          // 超限不保存：否则服务端每次 /tts 都 400，触发粘性降级
+          input.value = '';
+          showNote(note, '文字稿过长（上限 ' + LOCAL_REF_TEXT_MAX_CHARS + ' 字）', true);
+          return;
+        }
         settings = await saveSettings({ localRefAudio: base64, localRefText: refText });
         renderProviderConfigStatus();
         showNote(note, '已保存（' + audio.duration.toFixed(1) + ' 秒）', false);

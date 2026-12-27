@@ -79,7 +79,7 @@
   - `isProviderConfigured('local')` = ref audio 与 ref text 非空（endpoint 有默认值不参与判断）。
   - `synthesizeLocal()`：POST `/tts`，走现有 `deadline`/`wrapFetchError` 基建；响应 WAV 直接入现有播放链（与智谱 WAV 同路）。
   - **超时策略（本 Provider 特有）**：本地合成 RTF≈0.9，长句墙钟时间会超云端 3s 首音频预算；对 `local` 使用按长度伸缩的 deadline（`max(3s, 0.3s×字数 + 1s)`，上限 15s）。
-  - **迟到完成规则（本 Provider 特有）**：合成在 deadline 内、但完成时刻已晚于该句可用槽位（超出既有迟到阈值）时，**该句当次回浏览器内置、不置粘性降级**——与项目「宁可不用也不迟到」原则一致：用户听到的是即时正确的浏览器声，而不是拖垮后续句子的迟到克隆声；服务本身没坏，所以不粘性。deadline 超时（真超时）仍走既有粘性降级。
+  - **迟到完成规则（本 Provider 特有）**：合成在 deadline 内、但完成时刻已晚于该句可用槽位（超出既有迟到阈值）时，**该句当次回浏览器内置、不置粘性降级**——与项目「宁可不用也不迟到」原则一致：用户听到的是即时正确的浏览器声，而不是拖垮后续句子的迟到克隆声；服务本身没坏，所以不粘性。deadline 超时（真超时）同样**非粘性**（当次回浏览器内置、下一句重试本地），仅网络/HTTP 等非超时错误才置粘性降级。（修订注：此为实现评审 + 用户验收④确认后的修订——原文「真超时仍走粘性降级」会让长句在 RTF≈0.9 下因反复超时被永久流放本地引擎。）
 - 音色列表：静态单条「我的声音（克隆）」，复用现有分组列表/试听 UI。
 - `manifest.json`：`host_permissions` 增 `http://127.0.0.1/*` 与 `http://localhost/*`（match pattern 不支持端口号——端口只出现在 endpoint URL 里；这意味着放行本机任意端口，属已知且可接受的取舍）。
 - **语速（rate）策略**：已核实 `generate_voice_clone` 无 speed/rate 参数（仅 top_k/top_p/temperature/repetition_penalty/max_new_tokens），v1 **不透传语速**：合成后以实际音频时长参与槽位调度，迟到/溢出交给既有迟到与跳句规则；popup 与 README 注明「克隆声暂不支持语速调节」。将来若实际体验需要，再考虑 Web Audio 变速补偿（playbackRate 会变调，需评估）——留作未来项，v1 不做。
