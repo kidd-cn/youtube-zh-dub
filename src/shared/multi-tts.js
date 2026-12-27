@@ -32,7 +32,7 @@
   };
   const DEFAULT_FIRST_AUDIO_TIMEOUT_MS = 3000;
   const LOCAL_TIMEOUT_STREAK_LIMIT = 3; // 连续超时熔断阈值：N 次非粘性超时后置粘性降级
-  const LOCAL_MAX_PLAYBACK_RATE = 2.2; // 本地音频槽位补偿的播放变速上限（preservesPitch；截断比略快更伤体验）
+  const LOCAL_MAX_PLAYBACK_RATE = 2.5; // 本地音频可用窗口补偿的播放变速上限（preservesPitch；截断比略快更伤体验）
   const VOICES_TIMEOUT_MS = 6000;
   // 本地语音克隆引擎（v1 仅 macOS AS）：地址仅允许本机回环；参考音频时长 3–15 秒，
   // base64 字符数上限 2,800,000（超出置空，防止存储无限膨胀）。

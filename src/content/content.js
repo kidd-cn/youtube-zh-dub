@@ -593,14 +593,26 @@
     state.currentSentence = unit.translation || '';
     state.currentOriginal = unit.text || '';
     broadcastState();
+    // 本地引擎播放端按 实际音频时长/可用窗口 自适应变速（preservesPitch）。
+    // 可用窗口取「距下一句开始的间隔」（早于本句 end 也算，取决于字幕排布），
+    // 比本句字幕时长更贴近真实的可用时间。
+    let slotSec = Math.max(0.3, (unit.end || 0) - (unit.start || 0));
+    if (scheduler && Array.isArray(scheduler.units)) {
+      for (let i = unit.index + 1; i < scheduler.units.length; i++) {
+        const u = scheduler.units[i];
+        if (u && Number(u.start) > Number(unit.start)) {
+          slotSec = Math.min(30, Math.max(0.3, Number(u.start) - Number(unit.start)));
+          break;
+        }
+      }
+    }
     bgSend({
       type: M.TTS_SPEAK,
       id: id,
       text: unit.translation,
       rate: rate,
       voiceName: settings.voiceName || '',
-      // 字幕槽位时长：本地引擎无语速参数，播放端按 实际音频时长/槽位 自适应变速（preservesPitch）
-      slotSec: Math.max(0.3, (unit.end || 0) - (unit.start || 0))
+      slotSec: slotSec
     }).then(function (resp) {
       if (ttsState.id !== id) return;
       if (!resp || resp.ok === false) {
