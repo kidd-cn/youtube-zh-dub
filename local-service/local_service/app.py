@@ -25,6 +25,7 @@ MAX_REF_TEXT_CHARS = 500
 MAX_REF_B64_CHARS = 2_800_000
 MAX_LANGUAGE_CHARS = 32  # language 字段长度上限（审查补充约束）
 DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+MAX_WAITERS = 4  # 忙时最多排队的 /tts 请求数（不含正在合成的），超过立即 503
 
 # /health 暴露的引擎标识
 ENGINE_ID = "qwen3-tts-1.7b-base"
@@ -51,8 +52,11 @@ def _validate_duration(audio_bytes: bytes) -> JSONResponse | None:
 def create_app(engine) -> FastAPI:
     """构建 FastAPI 应用；engine 协议：ready -> bool、synthesize(...) -> WAV bytes。"""
     app = FastAPI(title="local-voice-clone-tts")
-    # 串行队列：同一时刻只允许一个请求进入引擎（忙时排队，不拒绝）
+    # 串行队列：同一时刻只允许一个请求进入引擎。等待中的 /tts 请求数有界（MAX_WAITERS），
+    # 超出立即 503——防止字幕密集时请求风暴占满线程池、饿死 /health（连续超时熔断的服务端一半）。
     lock = threading.Lock()
+    state = {"waiters": 0}
+    waiters_lock = threading.Lock()
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_to_400(request, exc):
@@ -62,7 +66,8 @@ def create_app(engine) -> FastAPI:
         )
 
     @app.get("/health")
-    def health():
+    async def health():
+        # async def：不占线程池——线程池被排队请求占满时 /health 仍能秒回
         return {"ok": True, "model_loaded": bool(engine.ready), "engine": ENGINE_ID}
 
     @app.post("/tts")
@@ -109,21 +114,32 @@ def create_app(engine) -> FastAPI:
         if rejection is not None:
             return rejection
 
-        # 5) 全部通过才进锁，串行调用引擎
-        try:
-            with lock:
-                wav_bytes = engine.synthesize(
-                    text=text,
-                    language=language,
-                    ref_audio_bytes=audio_bytes,
-                    ref_text=ref_text,
+        # 5) 有界排队：忙时最多 MAX_WAITERS 个等待，多余立即 503（校验已通过、不占锁）
+        with waiters_lock:
+            if state["waiters"] >= MAX_WAITERS:
+                return JSONResponse(
+                    {"ok": False, "error": "本地引擎忙，请稍后重试"},
+                    status_code=503,
                 )
-        except Exception:  # 引擎任何失败都转成 500，不让连接悬挂
-            logger.exception("引擎合成失败，已返回 500")
-            return JSONResponse(
-                {"ok": False, "error": "合成失败，服务内部错误"},
-                status_code=500,
-            )
+            state["waiters"] += 1
+        try:
+            try:
+                with lock:
+                    wav_bytes = engine.synthesize(
+                        text=text,
+                        language=language,
+                        ref_audio_bytes=audio_bytes,
+                        ref_text=ref_text,
+                    )
+            except Exception:  # 引擎任何失败都转成 500，不让连接悬挂
+                logger.exception("引擎合成失败，已返回 500")
+                return JSONResponse(
+                    {"ok": False, "error": "合成失败，服务内部错误"},
+                    status_code=500,
+                )
+        finally:
+            with waiters_lock:
+                state["waiters"] -= 1
 
         return Response(content=wav_bytes, media_type="audio/wav")
 

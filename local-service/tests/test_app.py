@@ -1,8 +1,11 @@
 """Task 1：本地服务骨架测试（全部用 FakeEngine，绝不加载真模型）。"""
 
 import base64
+import inspect
+import json
 import re
 import threading
+import time
 import warnings
 from io import BytesIO
 
@@ -199,3 +202,82 @@ def test_tts_engine_failure_returns_500_with_chinese_error():
     data = resp.json()
     assert data["ok"] is False
     assert re.search(r"[\u4e00-\u9fff]", data["error"]), f"错误信息不是中文: {data['error']!r}"
+
+
+# ---------------------------------------------------------------------------
+# 有界排队 + async /health（热修：防请求风暴占满 anyio 线程池饿死 /health）
+# ---------------------------------------------------------------------------
+
+def _start_server(app):
+    """在真实 uvicorn（守护线程）里起服务，返回 (server, port)。测试多并发用。"""
+    import httpx  # noqa: F401  (占位避免 lint 误报未用——真正用处在测试体内)
+    import uvicorn
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return server, port
+
+
+def test_health_endpoint_is_async():
+    """async def：不占线程池——线程池被排队请求占满时 /health 仍能秒回。"""
+    app = create_app(FakeEngine())
+    for route in app.routes:
+        if getattr(route, "path", None) == "/health":
+            assert inspect.iscoroutinefunction(route.endpoint), "/health 必须是 async def"
+            return
+    pytest.fail("未找到 /health 路由")
+
+
+def test_busy_queue_sheds_503_and_health_stays_alive():
+    """队列满（1 合成 + 4 排队）时：第 6 个请求立即 503；/health 仍秒回。"""
+    import httpx
+    import uvicorn
+
+    engine = FakeEngine(delay=0.6)
+    app = create_app(engine)
+    server, port = _start_server(app)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        body = json.dumps(valid_body())
+        results = []
+
+        def post():
+            with httpx.Client(trust_env=False, timeout=15) as client:
+                results.append(client.post(base + "/tts", content=body,
+                                           headers={"Content-Type": "application/json"}))
+
+        threads = [threading.Thread(target=post) for _ in range(6)]
+        for t in threads:
+            t.start()
+        time.sleep(0.3)  # 1 个进锁合成 + 4 个排队，此时队列已满
+
+        t0 = time.time()
+        with httpx.Client(trust_env=False, timeout=5) as client:
+            shed = client.post(base + "/tts", content=body,
+                               headers={"Content-Type": "application/json"})
+            health = client.get(base + "/health")
+        elapsed = time.time() - t0
+
+        assert shed.status_code == 503, f"期望 503，实际 {shed.status_code}"
+        assert "本地引擎忙" in shed.json()["error"]
+        assert elapsed < 0.4, f"忙时拒绝应立即返回，实际耗时 {elapsed:.2f}s"
+        assert health.status_code == 200
+        assert health.json()["ok"] is True
+
+        for t in threads:
+            t.join()
+        assert engine.max_inflight == 1
+        ok_count = sum(1 for r in results if r.status_code == 200)
+        shed_count = sum(1 for r in results if r.status_code == 503)
+        # 竞态宽松断言：至少 4 个 200（1 合成 + 3+ 排队），其余 503，无第三种结果
+        assert ok_count >= 4
+        assert ok_count + shed_count == 6
+    finally:
+        server.should_exit = True

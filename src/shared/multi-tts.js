@@ -31,6 +31,7 @@
     local: 'my-voice'
   };
   const DEFAULT_FIRST_AUDIO_TIMEOUT_MS = 3000;
+  const LOCAL_TIMEOUT_STREAK_LIMIT = 3; // 连续超时熔断阈值：N 次非粘性超时后置粘性降级
   const VOICES_TIMEOUT_MS = 6000;
   // 本地语音克隆引擎（v1 仅 macOS AS）：地址仅允许本机回环；参考音频时长 3–15 秒，
   // base64 字符数上限 2,800,000（超出置空，防止存储无限膨胀）。
@@ -553,6 +554,11 @@
       body: JSON.stringify(body),
       signal: deadline.signal
     });
+    if (r && r.status === 503) {
+      // 服务端有界排队已满：忙时快速拒绝。归入 timeout 类（非粘性）——本句回浏览器、下一句重试，
+      // 由 TTSManager 的连续超时熔断在持续忙时最终置粘性，避免请求风暴。
+      throw ttsError('timeout', '本地引擎忙，本句跳过', { provider: 'local', status: 503 });
+    }
     if (!r || !r.ok) {
       const detail = await readErrorBody(r);
       throw ttsError('http', '本地引擎 HTTP ' + ((r && r.status) || '错误') + (detail ? '：' + detail : ''), { provider: 'local', status: (r && r.status) || 0, detail: detail });
@@ -757,6 +763,7 @@
       this.previewId = null;
       this._previewSeq = 0;
       this._attempt = 0;
+      this._localTimeoutStreak = 0;
       this._watchdog = null;
       this._naturalStarted = false;
     }
@@ -804,6 +811,7 @@
       this.degraded = false;
       this.degradedProvider = null;
       this.fallbackReason = '';
+      this._localTimeoutStreak = 0;
       if (had && emit !== false) this._emitState();
     }
 
@@ -942,6 +950,16 @@
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
         settled = true;
         const nonSticky = timeoutClass === true && providerId === 'local';
+        if (nonSticky) {
+          // 连续超时熔断：连续 LOCAL_TIMEOUT_STREAK_LIMIT 次非粘性超时后置粘性降级，
+          // 防止字幕密集时请求风暴堆满服务端队列（「重试当前视频」/切音源恢复）。
+          this._localTimeoutStreak += 1;
+          if (this._localTimeoutStreak >= LOCAL_TIMEOUT_STREAK_LIMIT) {
+            this._localTimeoutStreak = 0;
+            this._fallbackToBrowser(providerId, '本地引擎连续 ' + LOCAL_TIMEOUT_STREAK_LIMIT + ' 次超时，已暂停本地引擎', true);
+            return;
+          }
+        }
         this._fallbackToBrowser(providerId, defaultVoiceEventError(reason), !nonSticky);
       };
       const mgr = this;
@@ -984,6 +1002,7 @@
           this._naturalStarted = true;
           this._clearWatchdog();
           this.usedProvider = provider;
+          if (provider === 'local') this._localTimeoutStreak = 0; // 成功即清零熔断计数
           if (this.paused && typeof audio.pause === 'function') { try { audio.pause(); } catch (e) {} }
           this._emit({ id: p.id, event: 'start', error: null });
           this._emitState();
