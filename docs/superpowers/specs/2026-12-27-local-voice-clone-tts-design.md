@@ -40,7 +40,8 @@
 ## 5. 约束
 
 - MV3：CSP 禁远程代码；新增 host permission `http://127.0.0.1:8377/*`。
-- 现有管线：句级合成、播当前句预合成下一句、首音频 ≤3s 预算、失败粘性降级浏览器内置。
+- 现有管线：句级合成、播当前句预合成下一句、首音频 ≤3s 预算、失败粘性降级浏览器内置、迟到句子宁可不用（LATE_START_MAX_SEC 原则）。
+- **v1 平台范围：仅 macOS（Apple Silicon）**。spike 数据（MPS bf16、RTF≈0.9）只在该平台成立；Windows/Linux 仅能 CPU 推理、RTF 大概率 >1，v1 不支持、README 与 popup 文案明确说明（我的判断，依据：用户自用机型为 Mac；未来如需再规划 CPU 档）。
 - `chrome.storage.local` 存参考音频（10s WAV 16k mono ≈ 320KB，base64 ≈ 430KB，配额内）。
 - 服务单机单实例；GPU 推理串行。
 
@@ -77,9 +78,11 @@
 - `multi-tts.js`：
   - `isProviderConfigured('local')` = ref audio 与 ref text 非空（endpoint 有默认值不参与判断）。
   - `synthesizeLocal()`：POST `/tts`，走现有 `deadline`/`wrapFetchError` 基建；响应 WAV 直接入现有播放链（与智谱 WAV 同路）。
-  - **超时策略（本 Provider 特有）**：本地合成 RTF≈0.9，长句墙钟时间会超云端 3s 首音频预算；对 `local` 使用按长度伸缩的 deadline（`max(3s, 0.3s×字数 + 1s)`，上限 15s），错过即按既有粘性降级回浏览器内置。
+  - **超时策略（本 Provider 特有）**：本地合成 RTF≈0.9，长句墙钟时间会超云端 3s 首音频预算；对 `local` 使用按长度伸缩的 deadline（`max(3s, 0.3s×字数 + 1s)`，上限 15s）。
+  - **迟到完成规则（本 Provider 特有）**：合成在 deadline 内、但完成时刻已晚于该句可用槽位（超出既有迟到阈值）时，**该句当次回浏览器内置、不置粘性降级**——与项目「宁可不用也不迟到」原则一致：用户听到的是即时正确的浏览器声，而不是拖垮后续句子的迟到克隆声；服务本身没坏，所以不粘性。deadline 超时（真超时）仍走既有粘性降级。
 - 音色列表：静态单条「我的声音（克隆）」，复用现有分组列表/试听 UI。
-- `manifest.json`：`host_permissions` 增 `http://127.0.0.1:8377/*`。
+- `manifest.json`：`host_permissions` 增 `http://127.0.0.1/*` 与 `http://localhost/*`（match pattern 不支持端口号——端口只出现在 endpoint URL 里；这意味着放行本机任意端口，属已知且可接受的取舍）。
+- **语速（rate）策略**：已核实 `generate_voice_clone` 无 speed/rate 参数（仅 top_k/top_p/temperature/repetition_penalty/max_new_tokens），v1 **不透传语速**：合成后以实际音频时长参与槽位调度，迟到/溢出交给既有迟到与跳句规则；popup 与 README 注明「克隆声暂不支持语速调节」。将来若实际体验需要，再考虑 Web Audio 变速补偿（playbackRate 会变调，需评估）——留作未来项，v1 不做。
 - `popup`：新增「本地引擎（我的声音）」区块——endpoint 输入框、「上传参考音频」文件选择（前端转 16k mono WAV base64，上限 15s）、参考文字稿 textarea、试听按钮、服务状态提示（打 `/health`，显示「服务未运行」帮助文案）。
 - 自动模式优先级：MiniMax → 豆包 → 智谱 → Azure → **本地** → 浏览器内置；日常用本地者手动选中即可（我的判断：auto 链头部留给云 Provider，避免装了服务的用户意外全量切到克隆声；用户可纠正）。
 
