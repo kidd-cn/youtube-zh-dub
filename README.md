@@ -4,7 +4,7 @@ Manifest V3 Chrome 扩展：用字幕（无字幕时可选 GLM ASR）翻译英�
 
 ## M2：多 Provider 自然语音（BYOK）
 
-M2 支持以下自然语音服务，全部由用户自备凭据（BYOK），凭据只保存在本机，不写入代码、日志或仓库：
+M2 支持以下自然语音服务，全部由用户自备凭据（BYOK），凭据只保存在本机，不写入代码、日志或仓库；最后一行为 M3 新增的本地声音克隆引擎，不需要任何 API Key（详见下方「M3」节）：
 
 | Provider | 需要填写的凭据 | 接口与鉴权摘要 | 默认音色 | 音频 / 音色列表 |
 |---|---|---|---|---|
@@ -12,22 +12,57 @@ M2 支持以下自然语音服务，全部由用户自备凭据（BYOK），凭�
 | **豆包（火山引擎语音合成）** | AppID + Access Token（+ Cluster，默认 `volcano_tts`） | `POST https://openspeech.bytedance.com/api/v1/tts`；`Authorization: Bearer;<Access Token>`；appid/token/cluster 在请求体 | `zh_female_tianmeitaozi_mars_bigtts` | Base64 MP3，响应 `code=3000`；无公开音色列表 API，使用内置 V1 HTTP 兼容官方中文音色清单 |
 | **智谱 GLM-TTS** | 智谱 API Key（留空时可复用上方 GLM 翻译 Key） | `POST https://open.bigmodel.cn/api/paas/v4/audio/speech`；`Authorization: Bearer <Key>`；模型 `glm-tts` | `tongtong`（彤彤） | WAV；无公开音色列表 API，使用内置 GLM-TTS 官方音色枚举 |
 | **Azure Speech** | Subscription Key + Region（如 `eastasia`） | `POST https://<region>.tts.speech.microsoft.com/cognitiveservices/v1`；`Ocp-Apim-Subscription-Key`，SSML | `zh-CN-XiaoxiaoNeural`（晓晓） | 24kHz MP3；音色优先 `GET /cognitiveservices/voices/list` 实时拉取中文音色，失败用内置清单 |
+| **本地引擎（我的声音）** | 无 API Key；需本机运行 `local-service/`，并上传参考音频（3–15 秒）+ 逐字文字稿 | `POST http://127.0.0.1:8377/tts`（默认地址，可在 popup 改为其他 127.0.0.1/localhost 端口）；无鉴权，请求不出本机 | 我的声音（克隆自参考音频） | WAV，本地实时合成；无音色列表（仅克隆音色一种） |
 
 ### 选择与降级规则
 
-- **自动模式（默认）**：按 **MiniMax → 豆包 → 智谱 → Azure** 选择首个凭据完整的 Provider。全部未配置时使用浏览器内置中文语音，并在 popup 明确提示“尚未配置任何自然语音服务”。
-- **手动选择**：popup 可手动选择自动 / MiniMax / 豆包 / 智谱 / Azure / 浏览器内置，Provider 与音色偏好持久化并记住。手动选中凭据不完整的 Provider 时回退浏览器内置，不自动改用其他云 Provider。
-- **回退与粘性降级**：合成失败、HTTP/协议/网络错误、首音频等待超过 3 秒或音频开始前播放失败，该句立即用浏览器内置语音念同一句；随后保持降级（后续句子直接走浏览器内置），直到点击“重试当前视频”或手动切换音源/Provider。不会自动尝试链上的下一个 Provider。
+- **自动模式（默认）**：按 **MiniMax → 豆包 → 智谱 → Azure → 本地** 选择首个配置完整的 Provider（本地引擎的“配置完整”= 已上传参考音频与文字稿，无需 API Key）。全部未配置时使用浏览器内置中文语音，并在 popup 明确提示“尚未配置任何自然语音服务”。
+- **手动选择**：popup 可手动选择自动 / MiniMax / 豆包 / 智谱 / Azure / 本地 / 浏览器内置，Provider 与音色偏好持久化并记住。手动选中凭据不完整的 Provider 时回退浏览器内置，不自动改用其他云 Provider。
+- **回退与粘性降级**：合成失败、HTTP/协议/网络错误、首音频等待超时（云 Provider 为 3 秒；本地引擎按句长伸缩，见 M3 节）或音频开始前播放失败，该句立即用浏览器内置语音念同一句；随后保持降级（后续句子直接走浏览器内置），直到点击“重试当前视频”或手动切换音源/Provider。不会自动尝试链上的下一个 Provider。本地引擎（M3）另有一点例外：**仅因超时降级时不粘性**——下一句仍会尝试本地引擎；网络/HTTP/协议错误仍按粘性规则处理。
 - **预合成不缓存**：当前句播放时在内存中预合成下一句（seek / cancel / 切换音源会丢弃）；不持久化任何合成音频，保留的只有 M1 翻译文本缓存。
 - **旧设置迁移**：旧的 Azure-only 设置安全迁移——旧默认 `ttsProvider:'azure'`（无新 Provider 字段）改为 `auto`（已配置 Azure 时仍自动选 Azure），手动浏览器选择不变，Azure Key/Region/音色不丢失。
 - **文案与配置**：每个 Provider 的凭据输入框都有清晰标签与帮助；MiniMax/Azure 支持分组中文音色列表、每个 Provider 均可点“试听”验证当前音色；popup 显示当前实际音源、解析目标与最近回退原因。
+
+## M3：本地声音克隆（Qwen3-TTS，可选）
+
+M3 新增可选的本地声音克隆引擎：在本机运行 `local-service/`（FastAPI + Qwen3-TTS），用你自己录制的参考音频克隆音色，配音完全免费、不需要任何 API Key，语音数据不出本机。
+
+- **引擎与性能**：[Qwen/Qwen3-TTS-12Hz-1.7B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base)（Apache-2.0）；macOS Apple Silicon 上以 MPS bf16 推理，Mac M5 实测 RTF≈0.9（合成 10 秒音频约需 9 秒）。
+- **平台（v1）**：仅 macOS Apple Silicon；Windows / Linux / Intel Mac 不支持。
+- **隐私**：参考音频与文字稿只发送到你本机的 `127.0.0.1` / `localhost`，不出本机；合成的音频不持久化（与 M2 相同，仅内存预合成），参考音频本身也只保存在本机 `chrome.storage.local`。
+
+### 启动本地服务
+
+1. 前提：macOS Apple Silicon 电脑，并安装 [uv](https://docs.astral.sh/uv/)；缺少 `.venv` 时 `run.sh` 会自动用它创建 Python 3.12 环境并安装依赖。
+2. 启动服务：
+
+   ```sh
+   cd local-service && ./run.sh
+   ```
+
+3. 首次启动会从 Hugging Face 下载约 4.2GB 模型权重，缓存在 `local-service/.models/`（已 gitignore，之后离线可用）。
+4. 服务默认监听 `127.0.0.1:8377`，提供 `GET /health` 与 `POST /tts`（返回 `audio/wav`）。popup 的本地引擎区域会显示健康状态；服务地址可在 popup 修改，但仅允许 `127.0.0.1` / `localhost`。
+5. 服务端测试：`cd local-service && .venv/bin/python -m pytest tests/ -q`。
+
+### 配置参考音频
+
+1. 录制约 10 秒参考音频：安静环境、自然语速朗读（内容自选，建议中文），并逐字记录文字稿。
+2. 在 popup 的「本地引擎（我的声音）」区域上传音频并填写「参考音频文字稿」后保存：音频须为 3–15 秒（<3 秒或 >15 秒会被拒绝），文字稿必须与音频逐字一致——克隆效果高度依赖它。
+3. 点「试听」确认效果；本地引擎无音色列表，音色固定为「我的声音」。
+
+### 限制（v1）
+
+- 仅 macOS Apple Silicon；不支持 Windows / Linux / Intel Mac。
+- 克隆音色不支持语速调节：Qwen3-TTS 不提供语速参数，popup 的「基础语速」设置不会作用于本地引擎（浏览器内置回退语音不受影响）。
+- 服务未启动或参考音频未配置时，本地引擎不可用：该句回退浏览器内置语音（降级规则见上方「选择与降级规则」）。
+- 单一克隆音色（无多音色选择）；合成的音频不持久化。
 
 ## 安装与设置
 
 1. 在 Chrome 打开 `chrome://extensions`，开启开发者模式，点击“加载已解压的扩展程序”，选择本仓库根目录；每次代码更新后点击“重新加载”。
 2. 打开任意 `youtube.com/watch` 英文视频，打开扩展 popup。
 3. 填写 **GLM API Key**（字幕翻译/ASR 需要，仅存本机 `chrome.storage.local`）。
-4. 在“音源”区域按需填写至少一个自然语音 Provider 的凭据并保存（只填你要用的即可）：
+4. 在“音源”区域按需填写至少一个自然语音 Provider 的凭据并保存（只填你要用的即可；本地引擎不需要凭据，见下方小节）：
 
 ### MiniMax
 
@@ -53,6 +88,12 @@ M2 支持以下自然语音服务，全部由用户自备凭据（BYOK），凭�
 2. 在 popup 的 Azure 区域填写 **Azure Speech Subscription Key** 与 **Region**，保存。
 3. 音色下拉框会尝试实时拉取 Azure 中文音色（失败用内置清单兜底），默认 `zh-CN-XiaoxiaoNeural`（晓晓），可点击“试听”确认。
 
+### 本地引擎（我的声音，可选）
+
+1. 前提：macOS Apple Silicon。按上方「M3」节启动本地服务（`cd local-service && ./run.sh`，首次启动下载约 4.2GB 模型），popup 本地区域健康状态显示「服务运行中 · 模型已加载」即服务就绪。
+2. 在 popup 的本地区域上传 3–15 秒参考音频、逐字填写文字稿并保存；服务地址默认 `http://127.0.0.1:8377`，一般无需修改。
+3. 点「试听」确认克隆效果，然后在“音源”下拉选中「本地引擎」或保持「自动」（自动模式下本地排在所有云 Provider 之后）。
+
 5. 保持“自动”或手动选中刚配置的 Provider，确认音色列表/试听正常，然后打开中文配音总开关。
 
 ## M2 手工验收清单
@@ -63,7 +104,7 @@ M2 支持以下自然语音服务，全部由用户自备凭据（BYOK），凭�
 
 1. 四个 Provider 的凭据输入框标签/帮助清晰（MiniMax API Key+Group ID；豆包 AppID+Access Token+Cluster；智谱 API Key 可复用 GLM Key；Azure Key+Region），保存后重开 popup 设置仍在。
 2. 清空所有自然语音 Provider 凭据并选择“自动”：应使用浏览器内置语音，popup 提示尚未配置；不影响 M1 字幕/ASR 流程。
-3. 仅配置一个 Provider 且选择“自动”：应选中该 Provider；按优先级配置多个（MiniMax → 豆包 → 智谱 → Azure）时，“自动”应选优先级最高的已配置者。
+3. 仅配置一个 Provider 且选择“自动”：应选中该 Provider；按优先级配置多个（MiniMax → 豆包 → 智谱 → Azure → 本地）时，“自动”应选优先级最高的已配置者。
 4. 手动切换到浏览器内置，重开 popup 仍保持浏览器内置；再手动切回某 Provider 仍记住。
 5. 每个 Provider 音色列表按语种/类别分组，含合理默认音色；MiniMax/Azure 实时拉取失败时仍有内置中文清单；各 Provider 的“试听”按钮能播放当前音色（试听失败提示错误但不触发全局降级）。
 6. 选中某 Provider 后播放英文字幕视频：首句应使用该 Provider 自然音色（目标 ≤3 秒出声），popup 显示实际音源；连续播放数句确认预合成使句间基本无明显空隙。
@@ -79,6 +120,18 @@ M2 支持以下自然语音服务，全部由用户自备凭据（BYOK），凭�
 4. **Azure**：填好 Key + Region → 音色列表加载（或兜底）→ 试听 → 播放视频确认 MP3 正常播放且音色正确。
 5. 对每个 Provider 至少在错误凭据或断网下验证一次“同句回退浏览器内置 + 粘性降级 + 手动重置恢复”。
 
+## M3 手工验收清单（本地引擎，可选）
+
+先 `cd local-service && ./run.sh` 启动服务并上传参考音频，重新加载扩展、刷新 YouTube 页面：
+
+1. 停掉服务：popup 不出现新报错噪音；自动/手动选其他 Provider 行为与 M2 一致；手动选本地但服务未运行时，播放该句回浏览器内置（粘性）。
+2. 起服务 + 已传参考音频，手动选本地播放英文视频：首句 ≤3 秒出声为克隆声（或 popup 明确显示降级原因）；连续数句句间无明显空隙。
+3. 播放中杀掉服务进程：当句之后粘性降级浏览器内置，popup 显示原因；重启服务后点「重试当前视频」恢复克隆声。
+4. 制造慢句（超长句或人为延迟）：超过伸缩超时的当句回浏览器内置，但**不粘性**——下一句仍尝试本地引擎。
+5. 断言参考音频不出本机：popup 开发者工具 Network 仅见 `127.0.0.1` 请求。
+6. 旧设置迁移：升级前配置的 Azure/MiniMax 凭据与手动选择在重载后保留。
+7. 参考音频时长校验：>15 秒与 <3 秒的文件上传均被拒绝并提示。
+
 ## 检查
 
 ```sh
@@ -89,6 +142,9 @@ node --check src/offscreen/offscreen.js
 node --check src/background/service-worker.js
 node --check src/popup/popup.js
 node --check src/content/content.js
+
+# 本地引擎服务端测试（M3；.venv 由 local-service/run.sh 自动创建）
+cd local-service && .venv/bin/python -m pytest tests/ -q
 ```
 
 ### 真实 API 验证（env-gated，缺省自动 SKIP）
