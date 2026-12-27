@@ -4,6 +4,7 @@
 Task 4 之前测试用 FakeEngine）。职责边界：只有 HTTP、校验与串行化，模型代码在别处。
 """
 
+import asyncio
 import base64
 import logging
 import threading
@@ -11,9 +12,10 @@ from io import BytesIO
 from typing import Any, Dict
 
 import soundfile as sf
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,7 @@ MAX_REF_B64_CHARS = 2_800_000
 MAX_LANGUAGE_CHARS = 32  # language 字段长度上限（审查补充约束）
 DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 MAX_WAITERS = 4  # 忙时最多排队的 /tts 请求数（不含正在合成的），超过立即 503
+DISCONNECT_POLL_SEC = 0.2  # 等锁期间轮询客户端断连的周期
 
 # /health 暴露的引擎标识
 ENGINE_ID = "qwen3-tts-1.7b-base"
@@ -75,7 +78,7 @@ def create_app(engine) -> FastAPI:
         }
 
     @app.post("/tts")
-    def tts(payload: Dict[str, Any] = Body(...)):
+    async def tts(request: Request, payload: Dict[str, Any] = Body(...)):
         text = payload.get("text")
         language = payload.get("language")
         ref_audio_b64 = payload.get("ref_audio_b64")
@@ -118,7 +121,9 @@ def create_app(engine) -> FastAPI:
         if rejection is not None:
             return rejection
 
-        # 5) 有界排队：忙时最多 MAX_WAITERS 个等待，多余立即 503（校验已通过、不占锁）
+        # 5) 有界排队 + 断连驱逐：忙时最多 MAX_WAITERS 个等待，多余立即 503。
+        # 等锁期间轮询客户端断连——扩展侧 deadline abort 后的「僵尸请求」不再占队列
+        # 等名额、不再白烧 GPU 合成给已断开的连接。
         with waiters_lock:
             if state["waiters"] >= MAX_WAITERS:
                 return JSONResponse(
@@ -126,15 +131,25 @@ def create_app(engine) -> FastAPI:
                     status_code=503,
                 )
             state["waiters"] += 1
+        acquired = False
         try:
+            while True:
+                if await request.is_disconnected():
+                    return JSONResponse({"ok": False, "error": "客户端已断开"}, status_code=499)
+                if lock.acquire(blocking=False):
+                    acquired = True
+                    break
+                await asyncio.sleep(DISCONNECT_POLL_SEC)
+            if await request.is_disconnected():
+                return JSONResponse({"ok": False, "error": "客户端已断开"}, status_code=499)
             try:
-                with lock:
-                    wav_bytes = engine.synthesize(
-                        text=text,
-                        language=language,
-                        ref_audio_bytes=audio_bytes,
-                        ref_text=ref_text,
-                    )
+                wav_bytes = await run_in_threadpool(
+                    engine.synthesize,
+                    text=text,
+                    language=language,
+                    ref_audio_bytes=audio_bytes,
+                    ref_text=ref_text,
+                )
             except Exception:  # 引擎任何失败都转成 500，不让连接悬挂
                 logger.exception("引擎合成失败，已返回 500")
                 return JSONResponse(
@@ -142,6 +157,8 @@ def create_app(engine) -> FastAPI:
                     status_code=500,
                 )
         finally:
+            if acquired:
+                lock.release()
             with waiters_lock:
                 state["waiters"] -= 1
 

@@ -281,3 +281,49 @@ def test_busy_queue_sheds_503_and_health_stays_alive():
         assert ok_count + shed_count == 6
     finally:
         server.should_exit = True
+
+
+def test_disconnected_waiter_is_evicted_not_synthesized():
+    """占住锁时收到一个立刻断开的排队请求：服务端应驱逐它而不是白烧合成。"""
+    import httpx
+    import socket
+
+    engine = FakeEngine(delay=0.5)
+    app = create_app(engine)
+    server, port = _start_server(app)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        body = json.dumps(valid_body())
+
+        a_result = {}
+
+        def post_a():
+            try:
+                with httpx.Client(trust_env=False, timeout=10) as client:
+                    a_result["resp"] = client.post(base + "/tts", content=body,
+                                                   headers={"Content-Type": "application/json"})
+            except Exception as exc:  # 显式带进断言，防止线程吞栈
+                a_result["exc"] = f"{type(exc).__name__}: {exc}"
+
+        ta = threading.Thread(target=post_a)
+        ta.start()
+        time.sleep(0.15)  # A 已进锁合成（0.5s）
+
+        # 僵尸请求：发完立刻断开连接
+        s = socket.create_connection(("127.0.0.1", port))
+        req = (
+            f"POST /tts HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body.encode('utf-8'))}\r\n"
+            f"Connection: close\r\n\r\n{body}"
+        )
+        s.sendall(req.encode("utf-8"))
+        s.close()
+
+        ta.join()
+        assert "resp" in a_result, f"A 请求异常：{a_result.get('exc')}"
+        time.sleep(1.0)  # 给服务端足够轮询周期驱逐僵尸（无修复时僵尸会在此完成合成）
+        assert a_result["resp"].status_code == 200
+        assert len(engine.calls) == 1, f"僵尸请求应被驱逐，实际合成了 {len(engine.calls)} 次"
+    finally:
+        server.should_exit = True
