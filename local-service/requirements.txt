@@ -1,0 +1,6 @@
+# 仅 macOS (Apple Silicon) v1。CPU/Windows/Linux 不受支持（见仓库设计文档）。
+qwen-tts==0.1.1
+torch==2.16.0
+fastapi==0.168.5
+uvicorn==0.58.0
+soundfile==0.14.0

@@ -1,0 +1,123 @@
+"""本地语音克隆 TTS 服务骨架：HTTP 层 + 请求校验 + 串行合成队列。
+
+本模块不加载任何模型：engine 通过 `create_app(engine)` 注入（协议见 README/设计文档，
+Task 4 之前测试用 FakeEngine）。职责边界：只有 HTTP、校验与串行化，模型代码在别处。
+"""
+
+import base64
+import threading
+from io import BytesIO
+from typing import Any, Dict
+
+import soundfile as sf
+from fastapi import Body, FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+
+# 校验边界（brief 逐字规定）
+MIN_REF_SEC = 3.0
+MAX_REF_SEC = 15.0
+MAX_TEXT_CHARS = 1000
+MAX_REF_TEXT_CHARS = 500
+MAX_REF_B64_CHARS = 2_800_000
+DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+
+# /health 暴露的引擎标识
+ENGINE_ID = "qwen3-tts-1.7b-base"
+
+
+def _reject(message: str) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": message}, status_code=400)
+
+
+def _validate_duration(audio_bytes: bytes) -> JSONResponse | None:
+    """用 soundfile 解码并检查时长 3–15 秒；越界/损坏返回 400，否则 None。"""
+    try:
+        info = sf.info(BytesIO(audio_bytes))
+    except (sf.SoundFileError, ValueError):
+        return _reject("参考音频无法解码或已损坏")
+    duration = info.frames / info.samplerate
+    if duration < MIN_REF_SEC:
+        return _reject(f"参考音频时长不足 {MIN_REF_SEC:g} 秒")
+    if duration > MAX_REF_SEC:
+        return _reject(f"参考音频时长超过 {MAX_REF_SEC:g} 秒")
+    return None
+
+
+def create_app(engine) -> FastAPI:
+    """构建 FastAPI 应用；engine 协议：ready -> bool、synthesize(...) -> WAV bytes。"""
+    app = FastAPI(title="local-voice-clone-tts")
+    # 串行队列：同一时刻只允许一个请求进入引擎（忙时排队，不拒绝）
+    lock = threading.Lock()
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_to_400(request, exc):
+        return JSONResponse(
+            {"ok": False, "error": "请求体不是合法 JSON 或字段类型不正确"},
+            status_code=400,
+        )
+
+    @app.get("/health")
+    def health():
+        return {"ok": True, "model_loaded": bool(engine.ready), "engine": ENGINE_ID}
+
+    @app.post("/tts")
+    def tts(payload: Dict[str, Any] = Body(...)):
+        text = payload.get("text")
+        language = payload.get("language")
+        ref_audio_b64 = payload.get("ref_audio_b64")
+        ref_text = payload.get("ref_text")
+
+        # 1) 字段缺失/类型
+        for name, value in (
+            ("text", text),
+            ("language", language),
+            ("ref_audio_b64", ref_audio_b64),
+            ("ref_text", ref_text),
+        ):
+            if not isinstance(value, str):
+                return _reject(f"缺少必填字段：{name}")
+        if not text:
+            return _reject("text 不能为空")
+        if not language:
+            return _reject("language 不能为空")
+        if not ref_text:
+            return _reject("ref_text 不能为空")
+
+        # 2) 字段长度
+        if len(text) > MAX_TEXT_CHARS:
+            return _reject(f"text 超过 {MAX_TEXT_CHARS} 字上限")
+        if len(ref_text) > MAX_REF_TEXT_CHARS:
+            return _reject(f"ref_text 超过 {MAX_REF_TEXT_CHARS} 字上限")
+        if len(ref_audio_b64) > MAX_REF_B64_CHARS:
+            return _reject(f"ref_audio_b64 超过 {MAX_REF_B64_CHARS:,} 字符上限")
+
+        # 3) base64 解码
+        try:
+            audio_bytes = base64.b64decode(ref_audio_b64, validate=True)
+        except ValueError:  # binascii.Error 是 ValueError 子类
+            return _reject("ref_audio_b64 不是合法的 base64")
+
+        # 4) 音频解码 + 时长边界
+        rejection = _validate_duration(audio_bytes)
+        if rejection is not None:
+            return rejection
+
+        # 5) 全部通过才进锁，串行调用引擎
+        try:
+            with lock:
+                wav_bytes = engine.synthesize(
+                    text=text,
+                    language=language,
+                    ref_audio_bytes=audio_bytes,
+                    ref_text=ref_text,
+                )
+        except Exception:  # 引擎任何失败都转成 500，不让连接悬挂
+            return JSONResponse(
+                {"ok": False, "error": "合成失败，服务内部错误"},
+                status_code=500,
+            )
+
+        return Response(content=wav_bytes, media_type="audio/wav")
+
+    return app
