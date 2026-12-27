@@ -511,7 +511,7 @@ h1 {
   padding: 0 3px 2px;
 }
 
-/* --- M2: provider selection & Edge voice list --- */
+/* --- M2: provider selection & Azure voice list --- */
 .provider-row {
   display: flex;
   flex-direction: column;
@@ -556,12 +556,12 @@ h1 {
   color: var(--warn);
 }
 
-#select-edge-voice optgroup {
+#select-azure-voice optgroup {
   font-weight: 600;
   color: var(--text);
 }
 
-#select-edge-voice option {
+#select-azure-voice option {
   font-weight: 400;
   color: var(--text);
 }

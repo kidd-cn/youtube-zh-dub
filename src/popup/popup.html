@@ -92,20 +92,25 @@
           <span class="provider-inline" id="provider-inline"></span>
         </div>
         <div class="provider-row" role="radiogroup" aria-label="音源选择">
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-edge" value="edge"> <span>Edge TTS 自然音色（默认）</span></label>
+          <label class="radio"><input type="radio" name="tts-provider" id="provider-azure" value="azure"> <span>Azure Speech 自然音色（已配置时默认）</span></label>
           <label class="radio"><input type="radio" name="tts-provider" id="provider-browser" value="browser"> <span>浏览器内置语音</span></label>
         </div>
-        <div class="field-hint" id="provider-hint">默认走 Edge TTS（微软免费自然音色，非官方接口）；连接失败/超时自动回退浏览器内置念同一句，不阻塞播放。Edge 整体不可用时会保持内置音源，直到手动切回。</div>
+        <div class="field-hint" id="provider-hint">填入 Azure Speech 订阅 Key 和区域后使用官方自然音色；未配置、失败或首音频超过 3 秒会回退浏览器内置。</div>
         <div class="save-note" id="provider-note" hidden></div>
       </div>
 
-      <div class="field" id="edge-voice-field">
+      <div class="field">
+        <label class="field-label" for="input-azure-key">Azure Speech Subscription Key</label>
+        <div class="key-row"><input type="password" id="input-azure-key" class="input" placeholder="Azure Speech 订阅密钥" autocomplete="off"><input type="text" id="input-azure-region" class="input" placeholder="区域，如 eastasia" autocomplete="off"></div>
+        <div class="field-hint">仅保存于本机 chrome.storage.local；区域仅允许小写字母和数字。</div>
+      </div>
+      <div class="field" id="azure-voice-field">
         <div class="field-label-row">
-          <label class="field-label" for="select-edge-voice">Edge 音色</label>
+          <label class="field-label" for="select-azure-voice">Azure 音色</label>
           <button type="button" class="btn btn-ghost btn-small" id="btn-preview-voice" title="用当前所选音色朗读一句示例">试听</button>
         </div>
-        <select id="select-edge-voice" class="input select"></select>
-        <div class="field-hint" id="edge-voice-hint">从 Edge 服务动态拉取全部中文音色（含粤语 / 台湾 / 方言），按语种分组；默认晓晓（zh-CN-XiaoxiaoNeural）。</div>
+        <select id="select-azure-voice" class="input select"></select>
+        <div class="field-hint" id="azure-voice-hint">从 Azure 拉取中文音色；未配置或拉取失败时使用内置清单，默认晓晓。</div>
       </div>
 
       <div class="field" id="browser-voice-field" hidden>
@@ -113,7 +118,7 @@
         <select id="select-voice" class="input select">
           <option value="">自动选择（推荐中文普通话）</option>
         </select>
-        <div class="field-hint" id="voice-hint">使用 Chrome / macOS 内置中文语音；Edge TTS 不可用时的回退音源。</div>
+        <div class="field-hint" id="voice-hint">使用 Chrome / macOS 内置中文语音；Azure 不可用时的回退音源。</div>
       </div>
 
       <div class="field">

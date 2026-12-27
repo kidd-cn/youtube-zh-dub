@@ -22,17 +22,18 @@ test('sanitizeSettings applies defaults and clamps baseRate', () => {
   assert.equal(S.sanitizeSettings({ enabledPreference: 'yes' }).enabledPreference, false);
 });
 
-test('sanitizeSettings handles M2 ttsProvider / edgeVoiceName fields', () => {
-  assert.equal(C.DEFAULT_SETTINGS.ttsProvider, 'edge');
-  assert.equal(C.DEFAULT_SETTINGS.edgeVoiceName, 'zh-CN-XiaoxiaoNeural');
+test('sanitizeSettings handles Azure fields and ignores old Edge fields', () => {
+  assert.equal(C.DEFAULT_SETTINGS.ttsProvider, 'azure');
+  assert.equal(C.DEFAULT_SETTINGS.azureVoiceName, 'zh-CN-XiaoxiaoNeural');
   assert.equal(S.sanitizeSettings({ ttsProvider: 'browser' }).ttsProvider, 'browser');
-  assert.equal(S.sanitizeSettings({ ttsProvider: 'weird' }).ttsProvider, 'edge');
-  assert.equal(S.sanitizeSettings({ ttsProvider: null }).ttsProvider, 'edge');
-  assert.equal(S.sanitizeSettings({ edgeVoiceName: '  zh-CN-YunxiNeural \n' }).edgeVoiceName, 'zh-CN-YunxiNeural');
-  assert.equal(S.sanitizeSettings({ edgeVoiceName: 42 }).edgeVoiceName, 'zh-CN-XiaoxiaoNeural');
-  const merged = S.mergeSettings(S.sanitizeSettings({ edgeVoiceName: 'zh-CN-YunxiNeural' }), { ttsProvider: 'browser' });
+  assert.equal(S.sanitizeSettings({ ttsProvider: 'weird' }).ttsProvider, 'azure');
+  assert.equal(S.sanitizeSettings({ ttsProvider: null }).ttsProvider, 'azure');
+  assert.equal(S.sanitizeSettings({ azureVoiceName: '  zh-CN-YunxiNeural \n' }).azureVoiceName, 'zh-CN-YunxiNeural');
+  assert.equal(S.sanitizeSettings({ azureRegion: 'EASTASIA' }).azureRegion, 'eastasia');
+  assert.equal(S.sanitizeSettings({ azureRegion: 'eastasia.evil' }).azureRegion, '');
+  const merged = S.mergeSettings(S.sanitizeSettings({ azureVoiceName: 'zh-CN-YunxiNeural' }), { ttsProvider: 'browser' });
   assert.equal(merged.ttsProvider, 'browser');
-  assert.equal(merged.edgeVoiceName, 'zh-CN-YunxiNeural');
+  assert.equal(merged.azureVoiceName, 'zh-CN-YunxiNeural');
 });
 
 test('mergeSettings merges partials without losing existing fields', () => {

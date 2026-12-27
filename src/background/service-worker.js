@@ -459,10 +459,10 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     });
   }
 
-  if (type === M.TTS_GET_EDGE_VOICES) {
+  if (type === M.TTS_GET_AZURE_VOICES) {
     return respondAsync(sendResponse, async function () {
       const res = await sendToOffscreen({
-        type: M.OFFSCREEN_GET_EDGE_VOICES,
+        type: M.OFFSCREEN_GET_AZURE_VOICES,
         allowFetch: message.allowFetch !== false
       });
       return {
@@ -564,7 +564,9 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         ok: true,
         settings: {
           ttsProvider: settings.ttsProvider,
-          edgeVoiceName: settings.edgeVoiceName,
+          azureSpeechKey: settings.azureSpeechKey,
+          azureRegion: settings.azureRegion,
+          azureVoiceName: settings.azureVoiceName,
           voiceName: settings.voiceName
         }
       };
@@ -610,7 +612,9 @@ chrome.storage.onChanged.addListener(function (changes, areaName) {
       type: M.OFFSCREEN_APPLY_TTS_SETTINGS,
       settings: {
         ttsProvider: settings.ttsProvider,
-        edgeVoiceName: settings.edgeVoiceName,
+        azureSpeechKey: settings.azureSpeechKey,
+        azureRegion: settings.azureRegion,
+        azureVoiceName: settings.azureVoiceName,
         voiceName: settings.voiceName
       }
     });

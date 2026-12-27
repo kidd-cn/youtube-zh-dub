@@ -16,14 +16,22 @@
     }
     if (typeof src.enabledPreference === 'boolean') out.enabledPreference = src.enabledPreference;
     if (typeof src.voiceName === 'string') out.voiceName = src.voiceName.trim();
-    if (src.ttsProvider === 'edge' || src.ttsProvider === 'browser') out.ttsProvider = src.ttsProvider;
-    if (typeof src.edgeVoiceName === 'string') out.edgeVoiceName = src.edgeVoiceName.trim();
+    if (src.ttsProvider === 'azure' || src.ttsProvider === 'browser') out.ttsProvider = src.ttsProvider;
+    if (typeof src.azureSpeechKey === 'string') out.azureSpeechKey = src.azureSpeechKey.trim();
+    if (typeof src.azureRegion === 'string') out.azureRegion = sanitizeAzureRegion(src.azureRegion);
+    if (typeof src.azureVoiceName === 'string') out.azureVoiceName = src.azureVoiceName.trim();
     if (src.baseRate != null && Number.isFinite(Number(src.baseRate))) {
       out.baseRate = U.clamp ? U.clamp(Number(src.baseRate), C.MIN_RATE, C.MAX_RATE)
         : Math.max(C.MIN_RATE, Math.min(C.MAX_RATE, Number(src.baseRate)));
     }
     if (typeof src.asrFallbackEnabled === 'boolean') out.asrFallbackEnabled = src.asrFallbackEnabled;
     return out;
+  }
+
+  // Azure regions are DNS labels, never URLs. Reject rather than attempting to repair unsafe input.
+  function sanitizeAzureRegion(value) {
+    const region = String(value || '').trim().toLowerCase();
+    return /^[a-z0-9]+$/.test(region) ? region : '';
   }
 
   function mergeSettings(current, partial) {
@@ -81,6 +89,7 @@
 
   const api = {
     sanitizeSettings: sanitizeSettings,
+    sanitizeAzureRegion: sanitizeAzureRegion,
     mergeSettings: mergeSettings,
     getSettings: getSettings,
     saveSettings: saveSettings,

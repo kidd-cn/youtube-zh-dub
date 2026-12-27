@@ -318,23 +318,23 @@ async function main() {
     await runTestKeyCase('TEST_API_KEY missing key', ['Key 测试失败', '未填写 GLM API Key', 'code=auth']);
     if (reqCount !== beforeMissing) throw new Error('缺少 Key 时不应发起网络请求');
 
-    // ------------------------- M2: Edge TTS wiring -------------------------
+    // ------------------------- M2: Azure Speech wiring -------------------------
     // The popup's Edge voice list goes popup -> service worker -> offscreen -> voices
     // endpoint, exercising the real offscreen document lifecycle and message routing.
     // The offscreen document is its own CDP target (not interceptable via the SW session),
     // so this accepts both outcomes: live fetch (network available) or the embedded
     // fallback list (offline) — both prove the full wiring works.
     await waitUntil(async () => {
-      const html = await popup.evalJs(`document.getElementById('select-edge-voice').innerHTML`);
+      const html = await popup.evalJs(`document.getElementById('select-azure-voice').innerHTML`);
       return html.includes('zh-CN-XiaoxiaoNeural');
-    }, 15000, 'edge voice list populated (live or fallback)');
-    const edgeSelectText = await popup.evalJs(`document.getElementById('edge-voice-hint').textContent`);
+    }, 15000, 'azure voice list populated (live or fallback)');
+    const edgeSelectText = await popup.evalJs(`document.getElementById('azure-voice-hint').textContent`);
     if (!/已加载 \d+ 个中文音色/.test(edgeSelectText)) {
-      throw new Error('Edge 音色提示异常：' + edgeSelectText);
+      throw new Error('Azure 音色提示异常：' + edgeSelectText);
     }
-    const providerChecked = await popup.evalJs(`document.getElementById('provider-edge').checked`);
-    if (!providerChecked) throw new Error('默认音源应为 Edge TTS');
-    console.log('[PASS] M2 edge voice list loaded via offscreen -> ' + edgeSelectText);
+    const providerChecked = await popup.evalJs(`document.getElementById('provider-azure').checked`);
+    if (!providerChecked) throw new Error('默认音源应为 Azure Speech');
+    console.log('[PASS] M2 Azure voice list loaded via offscreen -> ' + edgeSelectText);
 
     // Preview through the popup with the browser provider (hermetic: no WSS involved).
     const previewResp = await popup.evalJs(`new Promise(function (resolve) {
@@ -347,7 +347,7 @@ async function main() {
     }
     console.log('[PASS] M2 TTS_PREVIEW round-trip (popup -> SW -> offscreen)');
 
-    // Provider state reflects a manual switch to browser and back to edge.
+    // Provider state reflects a manual switch to browser and back to Azure.
     const switchToBrowser = await popup.evalJs(`(function () {
       const el = document.getElementById('provider-browser');
       el.checked = true;
@@ -362,7 +362,7 @@ async function main() {
       return s && s.ok && s.preferred === 'browser';
     }, 3000, 'provider switch to browser');
     const stateBrowser = await popup.evalJs(`(function () {
-      const el = document.getElementById('provider-edge');
+      const el = document.getElementById('provider-azure');
       el.checked = true;
       el.dispatchEvent(new Event('change'));
       return true;
@@ -372,8 +372,8 @@ async function main() {
       const s = await popup.evalJs(`new Promise(function (resolve) {
         chrome.runtime.sendMessage({ type: 'TTS_PROVIDER_STATE' }, function (resp) { resolve(resp || null); });
       })`);
-      return s && s.ok && s.preferred === 'edge';
-    }, 3000, 'provider switch back to edge');
+      return s && s.ok && s.preferred === 'azure';
+    }, 3000, 'provider switch back to Azure');
     console.log('[PASS] M2 provider switch persists and reports via TTS_PROVIDER_STATE');
 
     const swExceptions = sw.events.filter((e) => e.method === 'Runtime.exceptionThrown');

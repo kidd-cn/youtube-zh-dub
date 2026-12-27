@@ -1,8 +1,6 @@
 /*
  * Offscreen document (loaded by the service worker):
- *  - Owns TTS playback via the provider abstraction: M2 default is Edge TTS (natural
- *    voices, MP3 via WebSocket, played through <audio> in this document) with automatic
- *    per-sentence fallback to browser SpeechSynthesis (DualTTSProvider).
+ *  - Owns Azure Speech MP3 playback with automatic per-sentence browser fallback.
  *  - Owns tab audio capture + PCM16 WAV segmentation for the ASR fallback.
  *
  * TTS lives here (not in the content script) so tabCapture in ASR mode does not re-capture
@@ -15,7 +13,7 @@
   const ASR = Y.ASR;
 
   // ---------------------------------------------------------------------------
-  // TTS: Edge TTS (default) + browser SpeechSynthesis fallback behind DualTTSProvider
+  // TTS: Azure Speech + browser SpeechSynthesis fallback.
   // ---------------------------------------------------------------------------
   let currentTtsTabId = null;
 
@@ -32,48 +30,32 @@
     } catch (e) { /* extension shutting down */ }
   }
 
-  const browserTts = new Y.BrowserSpeechTTS({
-    onEvent: function (ev) { dual._handleBrowserEvent(ev); }
-  });
-
-  const edgeTts = new Y.EdgeSpeechTTS({
-    onEvent: function (ev) { dual._handleEdgeEvent(ev); },
-    onSocketDiagnostic: function (entry) { console.info('[YTZH Edge WS]', entry); }
-  });
-
-  const dual = new Y.DualTTSProvider({
-    edge: edgeTts,
-    browser: browserTts,
-    preferred: 'edge',
-    onEvent: sendTtsEvent,
-    onState: function () { /* provider state is pulled via OFFSCREEN_GET_PROVIDER_STATE */ }
-  });
-
-  let ttsSettings = { ttsProvider: 'edge', edgeVoiceName: '', voiceName: '' };
+  let activeId = null, activeProvider = null, usedProvider = null, azureDown = false, fallbackReason = '';
+  const browserTts = new Y.BrowserSpeechTTS({ onEvent: function (ev) { if (ev.id === activeId) { if (ev.event === 'start') usedProvider = 'browser'; sendTtsEvent(ev); } } });
+  const azureTts = new Y.AzureSpeechTTS({ onEvent: function (ev) {
+    if (ev.id !== activeId) return;
+    if (ev.event === 'start') { usedProvider = 'azure'; sendTtsEvent(ev); return; }
+    if (ev.event === 'error') { azureDown = true; fallbackReason = ev.error || 'Azure 合成失败'; activeProvider = 'browser'; browserTts.speak({ id: ev.id, text: pendingPayload.text, rate: pendingPayload.rate, voiceName: ttsSettings.voiceName }); return; }
+    sendTtsEvent(ev);
+  }});
+  let pendingPayload = null;
+  let ttsSettings = { ttsProvider: 'azure', azureSpeechKey: '', azureRegion: '', azureVoiceName: 'zh-CN-XiaoxiaoNeural', voiceName: '' };
   let lastAppliedProvider = null;
 
   // Offscreen documents have no chrome.storage: the service worker pushes TTS settings on
   // change (OFFSCREEN_APPLY_TTS_SETTINGS) and answers the boot-time OFFSCREEN_GET_SETTINGS.
   function applyTtsSettings(payload) {
     const src = payload && typeof payload === 'object' ? payload : {};
-    const prevProvider = ttsSettings.ttsProvider;
     ttsSettings = {
-      ttsProvider: src.ttsProvider === 'browser' ? 'browser' : 'edge',
-      edgeVoiceName: typeof src.edgeVoiceName === 'string' ? src.edgeVoiceName : '',
+      ttsProvider: src.ttsProvider === 'browser' ? 'browser' : 'azure',
+      azureSpeechKey: typeof src.azureSpeechKey === 'string' ? src.azureSpeechKey : '',
+      azureRegion: typeof src.azureRegion === 'string' ? src.azureRegion : '',
+      azureVoiceName: typeof src.azureVoiceName === 'string' ? src.azureVoiceName : 'zh-CN-XiaoxiaoNeural',
       voiceName: typeof src.voiceName === 'string' ? src.voiceName : ''
     };
-    if (ttsSettings.edgeVoiceName) edgeTts.setDefaultVoice(ttsSettings.edgeVoiceName);
-    // Only react to an actual provider change so unrelated settings writes do not clear
-    // the sticky "Edge down" state (PRD §8: stays on browser until the user manually
-    // switches back). A real provider switch invalidates in-flight prefetch.
-    if (ttsSettings.ttsProvider !== lastAppliedProvider) {
-      const isFirstApply = lastAppliedProvider === null;
-      lastAppliedProvider = ttsSettings.ttsProvider;
-      if (!isFirstApply || prevProvider !== ttsSettings.ttsProvider) edgeTts.clearPrefetch();
-      dual.setPreferred(ttsSettings.ttsProvider);
-    } else {
-      dual.setEdgeVoice(ttsSettings.edgeVoiceName);
-    }
+    azureTts.setSettings(ttsSettings);
+    if (ttsSettings.ttsProvider === 'azure' && lastAppliedProvider === 'browser') azureDown = false;
+    lastAppliedProvider = ttsSettings.ttsProvider;
   }
 
   // Boot: pull current TTS settings from the service worker.
@@ -275,13 +257,11 @@
     if (type === M.OFFSCREEN_TTS_SPEAK) {
       currentTtsTabId = msg.tabId != null ? msg.tabId : null;
       try {
-        dual.speak({
-          id: msg.id,
-          text: msg.text,
-          rate: msg.rate,
-          voiceName: msg.voiceName || ttsSettings.voiceName || '',
-          edgeVoiceName: ttsSettings.edgeVoiceName || ''
-        });
+        activeId = msg.id; pendingPayload = { text: msg.text, rate: msg.rate };
+        const useAzure = ttsSettings.ttsProvider === 'azure' && !azureDown && azureTts.configured();
+        activeProvider = useAzure ? 'azure' : 'browser'; usedProvider = activeProvider;
+        if (useAzure) azureTts.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: ttsSettings.azureVoiceName });
+        else browserTts.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: ttsSettings.voiceName });
         sendResponse({ ok: true });
       } catch (e) {
         sendResponse({ ok: false, error: (e && e.message) || String(e) });
@@ -290,19 +270,19 @@
     }
 
     if (type === M.OFFSCREEN_TTS_PAUSE) {
-      dual.pause();
+      if (activeProvider === 'azure') azureTts.pause(); else browserTts.pause();
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_RESUME) {
-      dual.resume();
+      if (activeProvider === 'azure') azureTts.resume(); else browserTts.resume();
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_CANCEL) {
-      dual.cancel();
+      azureTts.cancel(); browserTts.cancel(); activeId = null; pendingPayload = null;
       sendResponse({ ok: true });
       return false;
     }
@@ -322,10 +302,10 @@
     if (type === M.OFFSCREEN_TTS_PREFETCH) {
       currentTtsTabId = msg.tabId != null ? msg.tabId : null;
       try {
-        edgeTts.prefetch({
+        if (ttsSettings.ttsProvider === 'azure' && !azureDown) azureTts.prefetch({
           text: msg.text,
           rate: msg.rate,
-          voiceName: msg.voiceName || ttsSettings.edgeVoiceName || ''
+          voiceName: ttsSettings.azureVoiceName || ''
         }).catch(function () { /* prefetch is best-effort; speak falls back to live synth */ });
         sendResponse({ ok: true });
       } catch (e) {
@@ -334,10 +314,10 @@
       return false;
     }
 
-    if (type === M.OFFSCREEN_GET_EDGE_VOICES) {
+    if (type === M.OFFSCREEN_GET_AZURE_VOICES) {
       (async function () {
         try {
-          const res = await edgeTts.getEdgeVoices({ allowFetch: msg.allowFetch !== false });
+          const res = await azureTts.getAzureVoices();
           sendResponse({
             ok: true,
             voices: res.voices,
@@ -359,18 +339,11 @@
     }
 
     if (type === M.OFFSCREEN_GET_PROVIDER_STATE) {
-      const s = dual.getState();
       sendResponse({
         ok: true,
-        preferred: s.preferred,
-        used: s.used,
-        currentProvider: s.currentProvider,
-        edgeDown: s.edgeDown,
-        lastFallbackReason: s.lastFallbackReason,
-        lastFallbackAt: s.lastFallbackAt,
-        active: s.active,
-        previewing: s.previewing,
-        edgeVoiceName: ttsSettings.edgeVoiceName,
+        preferred: ttsSettings.ttsProvider, used: usedProvider, currentProvider: activeProvider,
+        azureDown: azureDown, lastFallbackReason: fallbackReason, active: activeId != null,
+        azureVoiceName: ttsSettings.azureVoiceName,
         ttsProvider: ttsSettings.ttsProvider
       });
       return false;
@@ -379,11 +352,9 @@
     if (type === M.OFFSCREEN_TTS_PREVIEW) {
       currentTtsTabId = msg.tabId != null ? msg.tabId : null;
       try {
-        const previewId = dual.preview({
-          text: msg.text || '',
-          voiceName: msg.voiceName || ttsSettings.edgeVoiceName || '',
-          browserVoiceName: ttsSettings.voiceName || ''
-        });
+        const previewId = 'preview-' + Date.now(); activeId = previewId; pendingPayload = { text: msg.text || '你好，这是一段中文配音试听。', rate: 1 };
+        if (ttsSettings.ttsProvider === 'azure' && !azureDown && azureTts.configured()) { activeProvider = 'azure'; azureTts.speak({ id: previewId, text: pendingPayload.text, rate: 1, voiceName: msg.voiceName || ttsSettings.azureVoiceName }); }
+        else { activeProvider = 'browser'; browserTts.speak({ id: previewId, text: pendingPayload.text, rate: 1, voiceName: ttsSettings.voiceName }); }
         sendResponse({ ok: true, previewId: previewId });
       } catch (e) {
         sendResponse({ ok: false, error: (e && e.message) || String(e) });
@@ -455,7 +426,7 @@
 
   // Clean up if the offscreen document is torn down.
   window.addEventListener('pagehide', function () {
-    try { dual.cancel(); } catch (e) {}
+    try { azureTts.cancel(); browserTts.cancel(); } catch (e) {}
     stopCapture(null);
   });
 })();
