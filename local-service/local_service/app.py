@@ -38,6 +38,7 @@ ENGINE_ID = "qwen3-tts-1.7b-base"
 
 
 def _reject(message: str) -> JSONResponse:
+    logger.warning("拒绝请求（400）：%s", message)
     return JSONResponse({"ok": False, "error": message}, status_code=400)
 
 
