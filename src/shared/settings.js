@@ -26,12 +26,14 @@
       'doubaoAppId', 'doubaoAccessToken', 'doubaoVoiceName',
       'zhipuApiKey', 'zhipuVoiceName',
       'azureSpeechKey', 'azureVoiceName',
-      'localEndpoint', 'localRefAudio', 'localRefText', 'localVoiceName'
+      'localEndpoint', 'localRefAudio', 'localRefId', 'localRefText', 'localVoiceName'
     ].forEach(function (key) {
       if (typeof src[key] === 'string') out[key] = src[key].trim();
     });
     out.localEndpoint = sanitizeLocalEndpoint(out.localEndpoint);
     if (out.localRefAudio.length > LOCAL_REF_AUDIO_MAX_CHARS) out.localRefAudio = '';
+    if (!/^[0-9a-f]{0,128}$/.test(out.localRefId || '')) out.localRefId = '';
+    if (!out.localRefAudio) out.localRefId = '';
     if (typeof src.doubaoCluster === 'string') {
       const cluster = src.doubaoCluster.trim();
       out.doubaoCluster = cluster || (C.DEFAULT_SETTINGS && C.DEFAULT_SETTINGS.doubaoCluster) || 'volcano_tts';
@@ -113,6 +115,52 @@
     return saveSettings(partial);
   }
 
+  // 仅包含 content script 需要的公开字段：绝不包含任何 API Key 或参考音频数据。
+  function toPublicSettings(settings) {
+    const s = settings || {};
+    const rawKey = String(s.apiKey || '');
+    const key = U.normalizeApiKey ? U.normalizeApiKey(rawKey) : rawKey.trim();
+    return {
+      enabledPreference: !!s.enabledPreference,
+      baseRate: Number(s.baseRate) || 1,
+      asrFallbackEnabled: s.asrFallbackEnabled !== false,
+      ttsProvider: s.ttsProvider || 'auto',
+      voiceName: s.voiceName || '',
+      hasApiKey: !!key,
+      minimaxVoiceName: s.minimaxVoiceName || '',
+      doubaoVoiceName: s.doubaoVoiceName || '',
+      zhipuVoiceName: s.zhipuVoiceName || '',
+      azureVoiceName: s.azureVoiceName || '',
+      localVoiceName: s.localVoiceName || '',
+      localEndpoint: s.localEndpoint || ''
+    };
+  }
+
+  function getPublicSettings(settings) {
+    if (!settings) return Promise.resolve().then(getSettings).then(toPublicSettings);
+    return toPublicSettings(settings);
+  }
+
+  // Offscreen TTS 文档只需这些字段；参考音频/凭据不随每次设置变更重复推送。
+  const TTS_SETTING_KEYS = [
+    'ttsProvider', 'voiceName',
+    'minimaxApiKey', 'minimaxGroupId', 'minimaxVoiceName',
+    'doubaoAppId', 'doubaoAccessToken', 'doubaoCluster', 'doubaoVoiceName',
+    'zhipuApiKey', 'zhipuVoiceName',
+    'azureSpeechKey', 'azureRegion', 'azureVoiceName',
+    'localEndpoint', 'localRefAudio', 'localRefId', 'localRefText', 'localVoiceName'
+  ];
+
+  function pickTtsSettings(settings) {
+    const s = settings || {};
+    const out = {};
+    for (let i = 0; i < TTS_SETTING_KEYS.length; i++) {
+      const k = TTS_SETTING_KEYS[i];
+      if (s[k] !== undefined) out[k] = s[k];
+    }
+    return out;
+  }
+
   function onSettingsChanged(listener) {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.onChanged) return function () {};
     const wrapped = function (changes, areaName) {
@@ -134,6 +182,9 @@
     getSettings: getSettings,
     saveSettings: saveSettings,
     updateSettings: updateSettings,
+    toPublicSettings: toPublicSettings,
+    getPublicSettings: getPublicSettings,
+    pickTtsSettings: pickTtsSettings,
     onSettingsChanged: onSettingsChanged
   };
 

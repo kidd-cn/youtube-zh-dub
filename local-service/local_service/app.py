@@ -6,8 +6,10 @@ Task 4 之前测试用 FakeEngine）。职责边界：只有 HTTP、校验与串
 
 import asyncio
 import base64
+import hashlib
 import logging
 import threading
+from collections import OrderedDict
 from io import BytesIO
 from typing import Any, Dict
 
@@ -29,6 +31,7 @@ MAX_LANGUAGE_CHARS = 32  # language 字段长度上限（审查补充约束）
 DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 MAX_WAITERS = 4  # 忙时最多排队的 /tts 请求数（不含正在合成的），超过立即 503
 DISCONNECT_POLL_SEC = 0.2  # 等锁期间轮询客户端断连的周期
+REF_CACHE_MAX_ENTRIES = 16  # /ref 参考音频 LRU 缓存条数上限（按内容 sha256 引用）
 
 # /health 暴露的引擎标识
 ENGINE_ID = "qwen3-tts-1.7b-base"
@@ -60,6 +63,26 @@ def create_app(engine) -> FastAPI:
     lock = threading.Lock()
     state = {"waiters": 0}
     waiters_lock = threading.Lock()
+    ref_cache: "OrderedDict[str, bytes]" = OrderedDict()
+    ref_lock = threading.Lock()
+
+    def _cache_ref(audio_bytes: bytes) -> str:
+        ref_id = hashlib.sha256(audio_bytes).hexdigest()
+        with ref_lock:
+            if ref_id in ref_cache:
+                ref_cache.move_to_end(ref_id)
+            else:
+                ref_cache[ref_id] = audio_bytes
+                while len(ref_cache) > REF_CACHE_MAX_ENTRIES:
+                    ref_cache.popitem(last=False)
+        return ref_id
+
+    def _lookup_ref(ref_id: str) -> bytes | None:
+        with ref_lock:
+            data = ref_cache.get(ref_id)
+            if data is not None:
+                ref_cache.move_to_end(ref_id)
+            return data
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_to_400(request, exc):
@@ -77,22 +100,44 @@ def create_app(engine) -> FastAPI:
             "engine": getattr(engine, "model_id", ENGINE_ID),
         }
 
+    @app.post("/ref")
+    async def upload_ref(payload: Dict[str, Any] = Body(...)):
+        """上传参考音频并返回内容 hash 引用；后续 /tts 只传 ref_id，避免每句重传大对象。"""
+        ref_audio_b64 = payload.get("ref_audio_b64")
+        if not isinstance(ref_audio_b64, str):
+            return _reject("缺少必填字段：ref_audio_b64")
+        if len(ref_audio_b64) > MAX_REF_B64_CHARS:
+            return _reject(f"ref_audio_b64 超过 {MAX_REF_B64_CHARS:,} 字符上限")
+        try:
+            audio_bytes = base64.b64decode(ref_audio_b64, validate=True)
+        except ValueError:
+            return _reject("ref_audio_b64 不是合法的 base64")
+        rejection = _validate_duration(audio_bytes)
+        if rejection is not None:
+            return rejection
+        ref_id = _cache_ref(audio_bytes)
+        return {"ok": True, "ref_id": ref_id, "bytes": len(audio_bytes)}
+
     @app.post("/tts")
     async def tts(request: Request, payload: Dict[str, Any] = Body(...)):
         text = payload.get("text")
         language = payload.get("language")
         ref_audio_b64 = payload.get("ref_audio_b64")
+        ref_id = payload.get("ref_id")
         ref_text = payload.get("ref_text")
 
-        # 1) 字段缺失/类型
+        # 1) 字段缺失/类型（ref_id 与 ref_audio_b64 二选一）
         for name, value in (
             ("text", text),
             ("language", language),
-            ("ref_audio_b64", ref_audio_b64),
             ("ref_text", ref_text),
         ):
             if not isinstance(value, str):
                 return _reject(f"缺少必填字段：{name}")
+        if ref_id is None and not isinstance(ref_audio_b64, str):
+            return _reject("缺少必填字段：ref_audio_b64")
+        if ref_id is not None and not isinstance(ref_id, str):
+            return _reject("ref_id 必须是字符串")
         if not text:
             return _reject("text 不能为空")
         if not language:
@@ -107,19 +152,26 @@ def create_app(engine) -> FastAPI:
             return _reject(f"language 超过 {MAX_LANGUAGE_CHARS} 字上限")
         if len(ref_text) > MAX_REF_TEXT_CHARS:
             return _reject(f"ref_text 超过 {MAX_REF_TEXT_CHARS} 字上限")
-        if len(ref_audio_b64) > MAX_REF_B64_CHARS:
+        if ref_id is not None and len(ref_id) > 128:
+            return _reject("ref_id 超过 128 字符上限")
+        if ref_id is None and len(ref_audio_b64) > MAX_REF_B64_CHARS:
             return _reject(f"ref_audio_b64 超过 {MAX_REF_B64_CHARS:,} 字符上限")
 
-        # 3) base64 解码
-        try:
-            audio_bytes = base64.b64decode(ref_audio_b64, validate=True)
-        except ValueError:  # binascii.Error 是 ValueError 子类
-            return _reject("ref_audio_b64 不是合法的 base64")
+        # 3) 参考音频：优先 ref_id（LRU 缓存命中），旧客户端回退 base64 内联
+        if ref_id is not None:
+            audio_bytes = _lookup_ref(ref_id)
+            if audio_bytes is None:
+                return _reject("参考音频引用不存在或已过期，请重新上传")
+        else:
+            try:
+                audio_bytes = base64.b64decode(ref_audio_b64, validate=True)
+            except ValueError:  # binascii.Error 是 ValueError 子类
+                return _reject("ref_audio_b64 不是合法的 base64")
 
-        # 4) 音频解码 + 时长边界
-        rejection = _validate_duration(audio_bytes)
-        if rejection is not None:
-            return rejection
+            # 4) 音频解码 + 时长边界
+            rejection = _validate_duration(audio_bytes)
+            if rejection is not None:
+                return rejection
 
         # 5) 有界排队 + 断连驱逐：忙时最多 MAX_WAITERS 个等待，多余立即 503。
         # 等锁期间轮询客户端断连——扩展侧 deadline abort 后的「僵尸请求」不再占队列
@@ -156,6 +208,10 @@ def create_app(engine) -> FastAPI:
                     {"ok": False, "error": "合成失败，服务内部错误"},
                     status_code=500,
                 )
+            # 合成完成后再次检查：客户端在合成期间断开时不再发送响应体。
+            # 注意：已进入 run_in_threadpool 的 GPU 推理无法中断（残余风险，见文档）。
+            if await request.is_disconnected():
+                return JSONResponse({"ok": False, "error": "客户端已断开"}, status_code=499)
         finally:
             if acquired:
                 lock.release()

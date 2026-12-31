@@ -599,3 +599,138 @@ test('withHardTimeout bounds stalled response bodies and translateText maps stal
   );
   assert.equal(attempts, 1);
 });
+
+test('translateText stops immediately when external signal is aborted (no retry / fallback)', async () => {
+  let calls = 0;
+  const controller = new AbortController();
+  const fetchImpl = (url, opts) => new Promise((resolve, reject) => {
+    calls++;
+    opts.signal.addEventListener('abort', () => {
+      const e = new Error('aborted');
+      e.name = 'AbortError';
+      reject(e);
+    }, { once: true });
+    if (calls === 1) controller.abort();
+  });
+  await assert.rejects(
+    () => A.translateText({
+      apiKey: 'k',
+      text: 'Cancel me',
+      models: [C.TRANSLATION_MODEL, 'glm-4.7'],
+      retryCount: 2,
+      chainRetryCount: 2,
+      chainBaseDelayMs: 0,
+      fetchImpl,
+      signal: controller.signal
+    }),
+    (e) => e.code === 'cancelled'
+  );
+  assert.equal(calls, 1, 'aborted request must not fan out to retries or next model');
+});
+
+test('already-aborted translateText signal makes zero requests', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  await assert.rejects(
+    () => A.translateText({
+      apiKey: 'k',
+      text: 'Never sent',
+      fetchImpl: async () => { calls++; return jsonResponse({}); },
+      signal: controller.signal
+    }),
+    (e) => e.code === 'cancelled'
+  );
+  assert.equal(calls, 0);
+});
+
+test('translateText times out once and falls back to next model immediately (no same-model retry)', async () => {
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push(body.model);
+    return new Promise((resolve, reject) => {
+      opts.signal.addEventListener('abort', () => {
+        const e = new Error('aborted');
+        e.name = 'AbortError';
+        reject(e);
+      }, { once: true });
+    });
+  };
+  let retryNotified = 0;
+  await assert.rejects(
+    () => A.translateText({
+      apiKey: 'k',
+      text: 'Timeout fallback',
+      models: ['glm-4.7-flash', 'glm-4.7'],
+      timeoutMs: 20,
+      retryCount: 2,
+      chainRetryCount: 0,
+      chainBaseDelayMs: 0,
+      fetchImpl,
+      onRetry: () => { retryNotified++; }
+    }),
+    (e) => e.code === 'timeout' && Array.isArray(e.triedModels) && e.triedModels.length === 2
+  );
+  assert.deepEqual(calls, ['glm-4.7-flash', 'glm-4.7']);
+  assert.equal(retryNotified, 0);
+});
+
+test('translateText falls back immediately on 5xx without same-model retry', async () => {
+  const models = [];
+  const fetchImpl = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    models.push(body.model);
+    if (body.model === 'glm-4.7-flash') return textResponse('upstream error', 502);
+    return jsonResponse({ choices: [{ message: { content: '第二个模型成功' } }] });
+  };
+  const out = await A.translateText({
+    apiKey: 'k',
+    text: 'Server error fallback',
+    models: ['glm-4.7-flash', 'glm-4.7'],
+    retryCount: 2,
+    chainRetryCount: 0,
+    chainBaseDelayMs: 0,
+    fetchImpl,
+    sleepFn: async () => {}
+  });
+  assert.equal(out, '第二个模型成功');
+  assert.deepEqual(models, ['glm-4.7-flash', 'glm-4.7']);
+});
+
+test('translateText maps stalled response body abort to timeout and aborts chain', async () => {
+  let aborted = false;
+  const fetchImpl = async (url, opts) => {
+    opts.signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => '',
+      json: () => new Promise(() => {})
+    };
+  };
+  await assert.rejects(
+    () => A.translateText({
+      apiKey: 'k',
+      text: 'Stalled body',
+      timeoutMs: 30,
+      retryCount: 0,
+      models: ['glm-4.7-flash'],
+      chainRetryCount: 0,
+      fetchImpl
+    }),
+    (e) => e.code === 'timeout'
+  );
+  assert.equal(aborted, true);
+});
+
+test('buildCacheKey includes version, model chain and prompt context', () => {
+  const base = A.buildCacheKey('vid1', 'Hello world', { model: 'glm-4.7-flash' });
+  assert.ok(base.startsWith(A.CACHE_KEY_VERSION + '::'));
+  assert.notEqual(base, A.buildCacheKey('vid2', 'Hello world', { model: 'glm-4.7-flash' }));
+  assert.notEqual(base, A.buildCacheKey('vid1', 'Hello  world', { model: 'glm-4.7-flash' }) === base ? '' : base, 'normalized whitespace must match');
+  assert.notEqual(base, A.buildCacheKey('vid1', 'Hello world', { model: 'glm-4.7' }));
+  assert.notEqual(base, A.buildCacheKey('vid1', 'Hello world', { model: 'glm-4.7-flash', title: 'Another title' }));
+  assert.notEqual(base, A.buildCacheKey('vid1', 'Hello world', { model: 'glm-4.7-flash', minimalPrompt: true }));
+  assert.notEqual(base, A.buildCacheKey('vid1', 'Hello world', { model: 'glm-4.7-flash', version: 'v9' }));
+});

@@ -37,8 +37,10 @@
       "js": [
         "src/shared/constants.js",
         "src/shared/util.js",
+        "src/shared/metrics.js",
         "src/shared/settings.js",
         "src/shared/captions.js",
+        "src/shared/youtube-adapter.js",
         "src/shared/scheduler.js",
         "src/content/content.js"
       ],

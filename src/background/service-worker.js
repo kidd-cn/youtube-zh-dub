@@ -5,7 +5,8 @@
 importScripts(
   '/src/shared/constants.js',
   '/src/shared/util.js',
-  '/src/shared/settings.js',
+  '/src/shared/metrics.js',
+  '/src/shared/cache-utils.js',
   '/src/shared/api.js'
 );
 
@@ -13,6 +14,17 @@ const C = globalThis.YTZH;
 const U = globalThis.YTZH;
 const M = C.MESSAGE;
 const ASR = C.ASR;
+
+// ---------------------------------------------------------------------------
+// Observability: bounded in-memory metrics ring (P2-1). No credentials or
+// transcript text are recorded — only counters, timings and short event tags.
+// ---------------------------------------------------------------------------
+const metrics = typeof U.createMetricsStore === 'function'
+  ? U.createMetricsStore({ maxSamples: 200, maxEvents: 80 })
+  : null;
+function mInc(name, delta) { if (metrics) metrics.inc(name, delta); }
+function mObserve(name, ms, meta) { if (metrics) metrics.observe(name, ms, meta); }
+function mEvent(name, detail) { if (metrics) metrics.event(name, detail); }
 
 // ---------------------------------------------------------------------------
 // Offscreen document lifecycle
@@ -101,14 +113,75 @@ async function cacheGet(key) {
   });
 }
 
+function normalizeSourceText(text) {
+  return U.normalizeWhitespace ? U.normalizeWhitespace(text) : String(text || '').trim();
+}
+
+async function cacheDelete(key) {
+  const db = await openCacheDb();
+  return new Promise(function (resolve) {
+    try {
+      const tx = db.transaction(C.CACHE_STORE, 'readwrite');
+      tx.objectStore(C.CACHE_STORE).delete(key);
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = function () { resolve(false); };
+    } catch (e) { resolve(false); }
+  });
+}
+
+// 读取并校验缓存：过期、source 不匹配或产物异常都视为未命中并清理。
+async function cacheGetValid(key, source) {
+  const cached = await cacheGet(key);
+  if (!cached) return null;
+  const check = U.isCacheRowValid ? U.isCacheRowValid(cached, source, Date.now(), C.CACHE_TTL_MS)
+    : { valid: typeof cached.translation === 'string' && !!cached.translation };
+  if (!check.valid) {
+    mInc('cache_invalid_' + (check.reason || 'unknown'));
+    if (check.reason !== 'empty') await cacheDelete(key).catch(function () {});
+    return null;
+  }
+  return cached;
+}
+
+async function cacheTrim() {
+  const db = await openCacheDb();
+  const maxEntries = Number(C.CACHE_MAX_ENTRIES) > 0 ? Number(C.CACHE_MAX_ENTRIES) : 500;
+  const ttl = Number(C.CACHE_TTL_MS) || 0;
+  return new Promise(function (resolve) {
+    try {
+      const tx = db.transaction(C.CACHE_STORE, 'readwrite');
+      const store = tx.objectStore(C.CACHE_STORE);
+      const req = store.getAll();
+      req.onsuccess = function () {
+        const rows = Array.isArray(req.result) ? req.result : [];
+        const plan = U.selectCacheEvictions
+          ? U.selectCacheEvictions(rows, Date.now(), ttl, maxEntries)
+          : { drop: [] };
+        plan.drop.forEach(function (key) { try { store.delete(key); } catch (e) {} });
+        if (plan.drop.length) mInc('cache_evicted', plan.drop.length);
+      };
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = function () { resolve(false); };
+    } catch (e) { resolve(false); }
+  });
+}
+
 async function cachePut(record) {
   const db = await openCacheDb();
-  return new Promise(function (resolve, reject) {
+  const now = Date.now();
+  const row = Object.assign({}, record, {
+    createdAt: record.createdAt != null ? record.createdAt : now,
+    source: normalizeSourceText(record.source),
+    expiresAt: now + (C.CACHE_TTL_MS || 0)
+  });
+  const ok = await new Promise(function (resolve, reject) {
     const tx = db.transaction(C.CACHE_STORE, 'readwrite');
-    tx.objectStore(C.CACHE_STORE).put(record);
+    tx.objectStore(C.CACHE_STORE).put(row);
     tx.oncomplete = function () { resolve(true); };
     tx.onerror = function () { reject(tx.error || new Error('cache put failed')); };
   });
+  try { await cacheTrim(); } catch (e) {}
+  return ok;
 }
 
 async function cacheCount() {
@@ -136,16 +209,44 @@ async function cacheClear() {
 }
 
 // ---------------------------------------------------------------------------
-// ASR chunk queue (one active tab capture at a time; sequential processing per tab)
+// ASR chunk queue (per-tab, sequential, epoch/capture isolated, abortable)
 // ---------------------------------------------------------------------------
-const asrQueues = new Map(); // tabId -> { items: [], processing: false, lastText: '' }
+const asrQueues = new Map(); // tabId -> { items: [], processing: false, lastText: '', epoch, captureId, controller }
 
 function getAsrQueue(tabId) {
   let q = asrQueues.get(tabId);
   if (!q) {
-    q = { items: [], processing: false, lastText: '' };
+    q = { items: [], processing: false, lastText: '', epoch: 0, captureId: null, controller: null };
     asrQueues.set(tabId, q);
   }
+  return q;
+}
+
+function abortAsrController(q) {
+  if (!q || !q.controller) return;
+  const ctrl = q.controller;
+  q.controller = null;
+  try { ctrl.abort(); } catch (e) {}
+}
+
+function asrChunkCurrent(q, chunk) {
+  if (!q || !chunk) return false;
+  const chunkEpoch = Number(chunk.epoch) || 0;
+  if (chunkEpoch !== (Number(q.epoch) || 0)) return false;
+  if (q.captureId && chunk.captureId && q.captureId !== chunk.captureId) return false;
+  return true;
+}
+
+function resetAsrQueue(tabId, captureId, epoch) {
+  if (tabId == null) return null;
+  const q = getAsrQueue(tabId);
+  if (q.items.length) mInc('asr_reset_cleared_chunks', q.items.length);
+  mInc('asr_reset');
+  q.items = [];
+  q.lastText = '';
+  q.captureId = captureId || null;
+  q.epoch = Number(epoch) || 0;
+  abortAsrController(q);
   return q;
 }
 
@@ -166,8 +267,55 @@ function serializeError(err) {
 // 该视频后续句子直接从它开始，避免逐句重复撞限流模型。
 // ---------------------------------------------------------------------------
 const preferredModelByVideo = new Map(); // videoId -> 上次翻译成功的免费模型
+const PREFERRED_MODEL_MAX_ENTRIES = 200; // 有界：超过后按插入顺序淘汰最旧的视频（P2-2）
 // videoId -> 曾触发内容安全：之后该视频直接用无上下文最小提示，阻止污染后续句子
 const translationContextPolicy = U.createVideoContextPolicy();
+// 进行中的翻译请求：requestId -> { controller, tabId }，支持端到端取消。
+const activeTranslations = new Map();
+
+function rememberPreferredModel(videoId, model) {
+  if (videoId == null || !model) return;
+  if (!preferredModelByVideo.has(videoId) && preferredModelByVideo.size >= PREFERRED_MODEL_MAX_ENTRIES) {
+    const oldest = preferredModelByVideo.keys().next();
+    if (!oldest.done) preferredModelByVideo.delete(oldest.value);
+  }
+  preferredModelByVideo.delete(videoId); // 重新插入以刷新 LRU 顺序
+  preferredModelByVideo.set(videoId, model);
+}
+
+function cancelTranslations(options) {
+  const opts = options || {};
+  const requestIds = Array.isArray(opts.requestIds) ? opts.requestIds.map(String) : [];
+  const tabId = opts.tabId != null ? opts.tabId : null;
+  let count = 0;
+  activeTranslations.forEach(function (entry, id) {
+    const match = (requestIds.length && requestIds.indexOf(String(id)) >= 0) ||
+      (!requestIds.length && tabId != null && entry.tabId === tabId) ||
+      (!requestIds.length && tabId == null);
+    if (!match) return;
+    count += 1;
+    try { entry.controller.abort(); } catch (e) {}
+  });
+  if (count) mInc('translate_cancelled', count);
+  return count;
+}
+
+function cancelTabWork(tabId) {
+  if (tabId == null) return;
+  cancelTranslations({ tabId: tabId });
+  stopAsrQueue(tabId);
+  asrQueues.delete(tabId); // 关闭的 tab 不再保留队列条目（P2-2 生命周期治理）
+  hasOffscreenDocument().then(function (exists) {
+    if (!exists) return;
+    return enqueueOffscreenCommand(function () {
+      return sendToOffscreen({ type: M.OFFSCREEN_TTS_CANCEL, tabId: tabId, release: true });
+    }).then(function () {
+      return enqueueOffscreenCommand(function () {
+        return sendToOffscreen({ type: M.OFFSCREEN_STOP_CAPTURE, tabId: tabId });
+      });
+    });
+  }).catch(function () {});
+}
 
 function modelChainForVideo(videoId) {
   const base = (C.TRANSLATION_MODEL_CHAIN && C.TRANSLATION_MODEL_CHAIN.length)
@@ -185,8 +333,9 @@ function enqueueAsrChunk(chunk) {
   const tabId = chunk.tabId;
   if (tabId == null) return;
   const q = getAsrQueue(tabId);
+  if (!asrChunkCurrent(q, chunk)) { mInc('asr_chunk_dropped_stale'); return; } // stale epoch/capture from before a reset
   // Drop oldest queued chunk if backlog grows: prefer freshness over completeness.
-  if (q.items.length >= ASR.MAX_QUEUED_CHUNKS) q.items.shift();
+  if (q.items.length >= ASR.MAX_QUEUED_CHUNKS) { q.items.shift(); mInc('asr_chunk_dropped_backlog'); }
   q.items.push(chunk);
   processAsrQueue(tabId);
 }
@@ -198,18 +347,27 @@ async function processAsrQueue(tabId) {
   try {
     while (q.items.length) {
       const chunk = q.items.shift();
+      if (!asrChunkCurrent(q, chunk)) { mInc('asr_chunk_dropped_stale'); continue; }
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      q.controller = controller;
+      const transcribeStartedAt = Date.now();
       try {
         const settings = await U.getSettings();
+        if (!asrChunkCurrent(q, chunk)) { mInc('asr_chunk_dropped_stale'); continue; }
         const text = await U.transcribeAudio({
           apiKey: settings.apiKey,
           wavBase64: chunk.wavBase64,
-          prompt: q.lastText ? q.lastText.slice(-400) : ''
+          prompt: q.lastText ? q.lastText.slice(-400) : '',
+          signal: controller ? controller.signal : undefined
         });
+        mObserve('asr_transcribe_ms', Date.now() - transcribeStartedAt);
+        if (!asrChunkCurrent(q, chunk)) { mInc('asr_result_dropped_stale'); continue; } // reset/stop happened while transcribing
         if (text) q.lastText = text;
         await sendToTab(tabId, {
           type: M.ASR_RESULT,
           tabId: tabId,
           captureId: chunk.captureId,
+          epoch: Number(chunk.epoch) || 0,
           index: chunk.index,
           text: text,
           startMs: chunk.startMs,
@@ -219,11 +377,17 @@ async function processAsrQueue(tabId) {
           rate: chunk.rate
         });
       } catch (err) {
+        if (q.controller === controller) q.controller = null;
+        mObserve('asr_transcribe_ms', Date.now() - transcribeStartedAt, { error: 1 });
+        if (!asrChunkCurrent(q, chunk)) continue;
         const error = serializeError(err);
+        if (error.code === 'cancelled') { mInc('asr_transcribe_cancelled'); continue; }
+        mInc('asr_error');
         await sendToTab(tabId, {
           type: M.ASR_ERROR,
           tabId: tabId,
           captureId: chunk.captureId,
+          epoch: Number(chunk.epoch) || 0,
           error: error,
           fatal: error.code === 'auth' || error.code === 'audio_too_large'
         });
@@ -231,17 +395,28 @@ async function processAsrQueue(tabId) {
           q.items = [];
           break;
         }
+      } finally {
+        if (q.controller === controller) q.controller = null;
       }
     }
   } finally {
     q.processing = false;
+    if (q.items.length) {
+      Promise.resolve().then(function () { processAsrQueue(tabId); });
+    }
   }
 }
 
 function stopAsrQueue(tabId) {
   if (tabId == null) return;
   const q = asrQueues.get(tabId);
-  if (q) { q.items = []; q.lastText = ''; }
+  if (q) {
+    q.items = [];
+    q.lastText = '';
+    q.epoch = (Number(q.epoch) || 0) + 1;
+    q.captureId = null;
+    abortAsrController(q);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -269,11 +444,13 @@ function getTabStreamId(tabId) {
 async function startAsrCapture(tabId, meta, streamId) {
   let sid = streamId;
   if (!sid) sid = await getTabStreamId(tabId);
+  resetAsrQueue(tabId, meta.captureId, meta.epoch || 0);
   const ack = await sendToOffscreen({
     type: M.OFFSCREEN_START_CAPTURE,
     tabId: tabId,
     streamId: sid,
     captureId: meta.captureId,
+    epoch: Number(meta.epoch) || 0,
     baseVideoTime: meta.baseVideoTime,
     rate: meta.rate,
     active: !!meta.active
@@ -281,7 +458,7 @@ async function startAsrCapture(tabId, meta, streamId) {
   if (!ack || !ack.ok) {
     throw { code: (ack && ack.code) || 'asr_capture_failed', message: (ack && ack.error) || '启动音频捕获失败' };
   }
-  await sendToTab(tabId, { type: M.ASR_CAPTURE_STARTED, tabId: tabId, captureId: meta.captureId });
+  await sendToTab(tabId, { type: M.ASR_CAPTURE_STARTED, tabId: tabId, captureId: meta.captureId, epoch: Number(meta.epoch) || 0 });
   return sid;
 }
 
@@ -329,45 +506,99 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (type === M.TRANSLATE) {
     return respondAsync(sendResponse, async function () {
       const videoId = message.videoId || 'unknown';
-      const cacheKey = U.buildCacheKey(videoId, message.text || '');
+      const requestId = message.requestId != null ? String(message.requestId) : ('tr-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      if (controller) activeTranslations.set(requestId, { controller: controller, tabId: senderTabId });
+      const translateStartedAt = Date.now();
       try {
-        const cached = await cacheGet(cacheKey);
-        if (cached && cached.translation) {
-          return { ok: true, translation: cached.translation, cached: true };
-        }
-      } catch (e) {
-        console.warn('[YTZH] cache read failed', e);
-      }
-      const settings = await U.getSettings();
-      const contextInput = translationContextPolicy.forRequest(videoId, message);
-      let usedModel = '';
-      const translation = await U.translateText({
-        apiKey: settings.apiKey,
-        text: message.text,
-        title: contextInput.title,
-        description: contextInput.description,
-        minimalPrompt: contextInput.minimalPrompt,
-        models: modelChainForVideo(videoId),
-        onContentSafety: function () {
-          translationContextPolicy.markContentSafety(videoId);
-        },
-        onModelUsed: function (model) {
-          usedModel = model;
-          preferredModelByVideo.set(videoId, model);
-        }
-      });
-      try {
-        await cachePut({
-          key: cacheKey,
-          videoId: videoId,
-          source: message.text,
-          translation: translation,
-          createdAt: Date.now()
+        const contextInput = translationContextPolicy.forRequest(videoId, message);
+        const models = modelChainForVideo(videoId);
+        const cacheKey = U.buildCacheKey(videoId, message.text || '', {
+          models: models,
+          title: contextInput.title,
+          description: contextInput.description,
+          minimalPrompt: contextInput.minimalPrompt
         });
-      } catch (e) {
-        console.warn('[YTZH] cache write failed', e);
+        try {
+          const cached = await cacheGetValid(cacheKey, message.text || '');
+          if (cached) {
+            if (controller && controller.signal.aborted) throw U.cancelledError ? U.cancelledError() : { code: 'cancelled', message: '请求已取消' };
+            mInc('translate_cache_hit');
+            mObserve('translate_ms', Date.now() - translateStartedAt, { cached: 1 });
+            return { ok: true, translation: cached.translation, cached: true };
+          }
+        } catch (e) {
+          if (e && e.code === 'cancelled') throw e;
+          console.warn('[YTZH] cache read failed', e);
+        }
+        if (controller && controller.signal.aborted) throw U.cancelledError ? U.cancelledError() : { code: 'cancelled', message: '请求已取消' };
+        mInc('translate_cache_miss');
+        const settings = await U.getSettings();
+        let usedModel = '';
+        const translation = await U.translateText({
+          apiKey: settings.apiKey,
+          text: message.text,
+          title: contextInput.title,
+          description: contextInput.description,
+          minimalPrompt: contextInput.minimalPrompt,
+          models: models,
+          signal: controller ? controller.signal : undefined,
+          onContentSafety: function () {
+            translationContextPolicy.markContentSafety(videoId);
+          },
+          onModelUsed: function (model) {
+            usedModel = model;
+            rememberPreferredModel(videoId, model);
+          }
+        });
+        mInc('translate_model_' + (usedModel || 'unknown'));
+        if (controller && controller.signal.aborted) throw U.cancelledError ? U.cancelledError() : { code: 'cancelled', message: '请求已取消' };
+        try {
+          await cachePut({
+            key: cacheKey,
+            videoId: videoId,
+            source: message.text,
+            translation: translation,
+            createdAt: Date.now()
+          });
+        } catch (e) {
+          console.warn('[YTZH] cache write failed', e);
+        }
+        mObserve('translate_ms', Date.now() - translateStartedAt);
+        return { ok: true, translation: translation, cached: false, model: usedModel, requestId: requestId };
+      } catch (err) {
+        if (err && err.code === 'cancelled') {
+          return { ok: false, error: { code: 'cancelled', message: (err && err.message) || '翻译请求已取消' } };
+        }
+        mInc('translate_error');
+        mObserve('translate_ms', Date.now() - translateStartedAt, { error: 1 });
+        throw err;
+      } finally {
+        activeTranslations.delete(requestId);
       }
-      return { ok: true, translation: translation, cached: false, model: usedModel };
+    });
+  }
+
+  if (type === M.TRANSLATE_CANCEL) {
+    const aborted = cancelTranslations({
+      requestIds: message.requestIds,
+      tabId: senderTabId != null ? senderTabId : message.tabId
+    });
+    safeSendResponse(sendResponse, { ok: true, aborted: aborted });
+    return false;
+  }
+
+  if (type === M.GET_PUBLIC_SETTINGS) {
+    return respondAsync(sendResponse, async function () {
+      const settings = await U.getSettings();
+      return { ok: true, settings: U.toPublicSettings(settings) };
+    });
+  }
+
+  if (type === M.SAVE_ENABLED_PREFERENCE) {
+    return respondAsync(sendResponse, async function () {
+      const next = await U.saveSettings({ enabledPreference: !!message.enabled });
+      return { ok: true, enabledPreference: !!next.enabledPreference };
     });
   }
 
@@ -382,6 +613,44 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     return respondAsync(sendResponse, async function () {
       const count = await cacheCount();
       return { ok: true, count: count };
+    });
+  }
+
+  // 诊断快照：聚合 service worker / offscreen 的有界指标环（无凭据、无文本内容）。
+  if (type === M.GET_DIAGNOSTICS) {
+    return respondAsync(sendResponse, async function () {
+      const count = await cacheCount().catch(function () { return -1; });
+      const asrQueuesInfo = [];
+      asrQueues.forEach(function (q, tabId) {
+        asrQueuesInfo.push({ tabId: tabId, queued: q.items.length, processing: !!q.processing, captureId: q.captureId ? 'set' : null, epoch: Number(q.epoch) || 0 });
+      });
+      let offscreen = null;
+      try {
+        if (await hasOffscreenDocument()) {
+          offscreen = await sendToOffscreen({ type: M.OFFSCREEN_GET_DIAGNOSTICS });
+          if (!offscreen || !offscreen.ok) offscreen = { ok: false, error: (offscreen && offscreen.error) || 'no response' };
+        }
+      } catch (e) {
+        offscreen = { ok: false, error: String(e && e.message || e) };
+      }
+      let extensionVersion = '';
+      try { extensionVersion = chrome.runtime.getManifest().version; } catch (e) { extensionVersion = ''; }
+      return {
+        ok: true,
+        diagnostics: {
+          generatedAt: Date.now(),
+          extensionVersion: extensionVersion,
+          cacheEntries: count,
+          preferredModels: preferredModelByVideo.size,
+          activeTranslations: activeTranslations.size,
+          asrQueues: asrQueuesInfo,
+          background: metrics ? metrics.snapshot() : null,
+          offscreen: offscreen && offscreen.ok ? (offscreen.diagnostics || null) : null,
+          offscreenError: offscreen && !offscreen.ok ? (offscreen.error || null) : null
+        }
+      };
+    }, function (err) {
+      return { ok: false, error: serializeError(err) };
     });
   }
 
@@ -550,6 +819,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       const tabId = senderTabId != null ? senderTabId : message.tabId;
       const meta = {
         captureId: message.captureId,
+        epoch: Number(message.epoch) || 0,
         baseVideoTime: message.baseVideoTime,
         rate: message.rate,
         active: message.active !== false
@@ -564,7 +834,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         const messageText = (err && err.message) || String(err);
         const error = { code: code, message: messageText };
         if (tabId != null) {
-          sendToTab(tabId, { type: M.ASR_ERROR, tabId: tabId, captureId: meta.captureId, error: error, fatal: true });
+          sendToTab(tabId, { type: M.ASR_ERROR, tabId: tabId, captureId: meta.captureId, epoch: meta.epoch, error: error, fatal: true });
         }
         return { ok: false, error: error };
       }
@@ -575,7 +845,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     return respondAsync(sendResponse, async function () {
       const tabId = senderTabId != null ? senderTabId : message.tabId;
       stopAsrQueue(tabId);
-      if (await hasOffscreenDocument()) {
+      if (tabId != null && await hasOffscreenDocument()) {
         await sendToOffscreen({ type: M.OFFSCREEN_STOP_CAPTURE, tabId: tabId });
       }
       return { ok: true };
@@ -585,17 +855,29 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (type === M.ASR_RESET || type === M.ASR_SET_ACTIVE) {
     return respondAsync(sendResponse, async function () {
       const tabId = senderTabId != null ? senderTabId : message.tabId;
-      if (type === M.ASR_RESET) stopAsrQueue(tabId);
-      await enqueueOffscreenCommand(function () {
-        return sendToOffscreen({
-          type: type === M.ASR_RESET ? M.OFFSCREEN_ASR_RESET : M.OFFSCREEN_ASR_SET_ACTIVE,
-          tabId: tabId,
-          captureId: message.captureId,
-          baseVideoTime: message.baseVideoTime,
-          rate: message.rate,
-          active: message.active
+      if (type === M.ASR_RESET) {
+        resetAsrQueue(tabId, message.captureId, message.epoch);
+      } else {
+        const q = getAsrQueue(tabId);
+        if (message.epoch != null && Number(message.epoch) !== (Number(q.epoch) || 0)) {
+          resetAsrQueue(tabId, message.captureId, message.epoch);
+        } else {
+          if (message.captureId && !q.captureId) q.captureId = message.captureId;
+        }
+      }
+      if (tabId != null) {
+        await enqueueOffscreenCommand(function () {
+          return sendToOffscreen({
+            type: type === M.ASR_RESET ? M.OFFSCREEN_ASR_RESET : M.OFFSCREEN_ASR_SET_ACTIVE,
+            tabId: tabId,
+            captureId: message.captureId,
+            epoch: message.epoch,
+            baseVideoTime: message.baseVideoTime,
+            rate: message.rate,
+            active: message.active
+          });
         });
-      });
+      }
       return { ok: true };
     });
   }
@@ -605,20 +887,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     // Offscreen documents have no chrome.storage; hand out the TTS-relevant settings.
     return respondAsync(sendResponse, async function () {
       const settings = await U.getSettings();
-      return {
-        ok: true,
-        settings: {
-          ttsProvider: settings.ttsProvider,
-          minimaxApiKey: settings.minimaxApiKey, minimaxGroupId: settings.minimaxGroupId, minimaxVoiceName: settings.minimaxVoiceName,
-          doubaoAppId: settings.doubaoAppId, doubaoAccessToken: settings.doubaoAccessToken, doubaoCluster: settings.doubaoCluster, doubaoVoiceName: settings.doubaoVoiceName,
-          zhipuApiKey: settings.zhipuApiKey, zhipuVoiceName: settings.zhipuVoiceName,
-          azureSpeechKey: settings.azureSpeechKey,
-          azureRegion: settings.azureRegion,
-          azureVoiceName: settings.azureVoiceName,
-          localEndpoint: settings.localEndpoint, localRefAudio: settings.localRefAudio, localRefText: settings.localRefText, localVoiceName: settings.localVoiceName,
-          voiceName: settings.voiceName
-        }
-      };
+      return { ok: true, settings: U.pickTtsSettings(settings) };
     }, function (err) {
       return { ok: false, error: serializeError(err) };
     });
@@ -654,23 +923,41 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 // ---------------------------------------------------------------------------
 chrome.storage.onChanged.addListener(function (changes, areaName) {
   if (areaName !== 'local' || !changes[C.STORAGE_KEY]) return;
+  const change = changes[C.STORAGE_KEY];
   Promise.all([U.getSettings(), hasOffscreenDocument()]).then(function (results) {
     const settings = results[0];
     const exists = results[1];
-    if (!exists) return; // nothing to push; offscreen pulls settings at boot
-    return sendToOffscreen({
-      type: M.OFFSCREEN_APPLY_TTS_SETTINGS,
-      settings: {
-        ttsProvider: settings.ttsProvider,
-        minimaxApiKey: settings.minimaxApiKey, minimaxGroupId: settings.minimaxGroupId, minimaxVoiceName: settings.minimaxVoiceName,
-        doubaoAppId: settings.doubaoAppId, doubaoAccessToken: settings.doubaoAccessToken, doubaoCluster: settings.doubaoCluster, doubaoVoiceName: settings.doubaoVoiceName,
-        zhipuApiKey: settings.zhipuApiKey, zhipuVoiceName: settings.zhipuVoiceName,
-        azureSpeechKey: settings.azureSpeechKey,
-        azureRegion: settings.azureRegion,
-        azureVoiceName: settings.azureVoiceName,
-        localEndpoint: settings.localEndpoint, localRefAudio: settings.localRefAudio, localRefText: settings.localRefText, localVoiceName: settings.localVoiceName,
-        voiceName: settings.voiceName
+    if (exists) {
+      const prevRaw = U.sanitizeSettings(U.migrateSettings(change.oldValue || {}));
+      const prevTts = U.pickTtsSettings(prevRaw);
+      const nextTts = U.pickTtsSettings(settings);
+      const diff = {};
+      Object.keys(nextTts).forEach(function (key) {
+        if (nextTts[key] !== prevTts[key]) diff[key] = nextTts[key];
+      });
+      if (Object.keys(diff).length) {
+        return sendToOffscreen({
+          type: M.OFFSCREEN_APPLY_TTS_SETTINGS,
+          settings: diff,
+          partial: true
+        });
       }
-    });
+    }
   }).catch(function () { /* best effort */ });
+  // Content scripts only ever receive public settings (no keys / reference audio).
+  try {
+    chrome.tabs.query({}, function (tabs) {
+      void (chrome.runtime && chrome.runtime.lastError);
+      (tabs || []).forEach(function (tab) {
+        if (tab && tab.id != null) sendToTab(tab.id, { type: M.SETTINGS_CHANGED });
+      });
+    });
+  } catch (e) { /* best effort */ }
 });
+
+// Clean up per-tab TTS/ASR/translation state when a tab closes.
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener(function (tabId) {
+    cancelTabWork(tabId);
+  });
+}

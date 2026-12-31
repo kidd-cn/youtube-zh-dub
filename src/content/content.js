@@ -13,11 +13,40 @@
 
   const M = Y.MESSAGE;
   const MODE = Y.MODE;
+  const DOM = Y.DOM_SELECTORS || {
+    player: '#movie_player',
+    playerId: 'movie_player',
+    video: '#movie_player video.html5-main-video',
+    videoFallback: 'video',
+    controls: '.ytp-right-controls',
+    subtitlesButton: '.ytp-subtitles-button',
+    controlButton: '.ytzh-control-button',
+    adShowingClass: 'ad-showing',
+    adInterruptingClass: 'ad-interrupting'
+  };
 
   // ---------------------------------------------------------------------------
   // Globals / state
   // ---------------------------------------------------------------------------
-  let settings = Object.assign({}, Y.DEFAULT_SETTINGS);
+  // Content scripts only hold public settings (no API keys / reference audio).
+  function normalizePublicSettings(raw) {
+    const s = raw || {};
+    return {
+      enabledPreference: !!s.enabledPreference,
+      baseRate: Number(s.baseRate) || 1,
+      asrFallbackEnabled: s.asrFallbackEnabled !== false,
+      ttsProvider: s.ttsProvider || 'auto',
+      voiceName: s.voiceName || '',
+      hasApiKey: !!s.hasApiKey,
+      minimaxVoiceName: s.minimaxVoiceName || '',
+      doubaoVoiceName: s.doubaoVoiceName || '',
+      zhipuVoiceName: s.zhipuVoiceName || '',
+      azureVoiceName: s.azureVoiceName || '',
+      localVoiceName: s.localVoiceName || '',
+      localEndpoint: s.localEndpoint || ''
+    };
+  }
+  let settings = normalizePublicSettings({});
 
   function createInitialState() {
     return {
@@ -47,6 +76,19 @@
 
   let state = createInitialState();
   let session = 0;
+  let intentEpoch = 0; // bumped on every explicit user intent change; async loaders compare
+  let translationSeq = 0;
+  let asrEpochSeq = 0;
+  // 轻量观测（P2-1）：有界内存指标环。metrics.js 不在 node 测试 harness 中加载，需防御。
+  const metrics = typeof Y.createMetricsStore === 'function' ? Y.createMetricsStore({ maxSamples: 120, maxEvents: 60 }) : null;
+  function observeTranslateRoundtrip(startedAt, resp) {
+    if (!metrics) return;
+    const ms = Date.now() - startedAt;
+    const ok = !!(resp && resp.ok);
+    const cancelled = !!(resp && resp.error && resp.error.code === 'cancelled');
+    metrics.observe('translate_roundtrip_ms', ms, { cached: ok && resp.cached ? 1 : 0, error: !ok && !cancelled ? 1 : 0 });
+    metrics.inc(ok ? 'translate_ok' : (cancelled ? 'translate_cancelled' : 'translate_failed'));
+  }
   let sessionVideoId = null;
   let currentData = null;
   let dataLoaded = false;
@@ -83,11 +125,42 @@
   }
 
   function makeAsrState() {
-    return { captureId: null, started: false, lastStart: 0, lastErrSig: '' };
+    return { captureId: null, started: false, lastStart: 0, lastErrSig: '', epoch: 0 };
   }
 
   function makeTranslationState() {
-    return { queue: [], queued: new Set(), inflight: new Set(), activeCount: 0 };
+    return { queue: [], queued: new Set(), inflight: new Set(), requestIds: new Set(), activeCount: 0 };
+  }
+
+  function nextIntentEpoch() {
+    intentEpoch += 1;
+    return intentEpoch;
+  }
+
+  function nextAsrEpoch() {
+    asrEpochSeq += 1;
+    return asrEpochSeq;
+  }
+
+  function loadStillWanted(sid, epoch) {
+    return sid === session &&
+      epoch === intentEpoch &&
+      state.totalEnabled &&
+      !state.manualOriginal &&
+      !state.fatal;
+  }
+
+  function cancelPendingTranslations() {
+    const ts = translationState;
+    if (!ts || !ts.requestIds || !ts.requestIds.size) return;
+    const ids = [];
+    ts.requestIds.forEach(function (id) { ids.push(id); });
+    bgSend({ type: M.TRANSLATE_CANCEL, requestIds: ids }).then(function () {});
+  }
+
+  function resetTranslationQueue() {
+    cancelPendingTranslations();
+    translationState = makeTranslationState();
   }
 
   // ---------------------------------------------------------------------------
@@ -148,7 +221,7 @@
       errors: state.errors.slice(-Y.MAX_ERROR_LOG),
       adActive: state.adActive,
       asrNeedsGesture: state.asrNeedsGesture,
-      hasApiKey: !!String(settings.apiKey || '').trim(),
+      hasApiKey: !!settings.hasApiKey,
       asrFallbackEnabled: !!settings.asrFallbackEnabled,
       baseRate: settings.baseRate,
       voiceName: settings.voiceName,
@@ -181,7 +254,7 @@
   }
 
   function saveEnabledPreference(enabled) {
-    Y.saveSettings({ enabledPreference: !!enabled }).catch(function () {});
+    bgSend({ type: M.SAVE_ENABLED_PREFERENCE, enabled: !!enabled }).then(function () {});
   }
 
   function getTitleFallback() {
@@ -231,9 +304,9 @@
   // Control-bar button (4 states: idle gray / loading spinner / active bright / error !)
   // ---------------------------------------------------------------------------
   function ensureControlButton() {
-    const controls = document.querySelector('.ytp-right-controls');
+    const controls = document.querySelector(DOM.controls);
     if (!controls) return;
-    let btn = controls.querySelector('.ytzh-control-button');
+    let btn = controls.querySelector(DOM.controlButton);
     if (!btn) {
       btn = document.createElement('button');
       btn.type = 'button';
@@ -250,7 +323,7 @@
         onControlButtonClick();
       });
       // Put it near the subtitle/settings controls.
-      const subtitlesBtn = controls.querySelector('.ytp-subtitles-button');
+      const subtitlesBtn = controls.querySelector(DOM.subtitlesButton);
       if (subtitlesBtn && subtitlesBtn.parentNode === controls) controls.insertBefore(btn, subtitlesBtn);
       else controls.insertBefore(btn, controls.firstChild);
     }
@@ -273,7 +346,7 @@
 
   function updateControlButton() {
     if (!controlButton) {
-      const existing = document.querySelector('.ytzh-control-button');
+      const existing = document.querySelector(DOM.controlButton);
       if (existing) controlButton = existing;
     }
     if (!controlButton) return;
@@ -303,37 +376,87 @@
     }
   }
 
+  function delayMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  async function fetchInnerTubePlayer(videoId) {
+    const adapter = Y.buildPlayerInit ? Y : null;
+    let res;
+    try {
+      if (adapter) {
+        res = await fetchWithTimeout(Y.YOUTUBE_PLAYER_ENDPOINT, adapter.buildPlayerInit(videoId), Y.CAPTION_TIMEOUT_MS || 10000);
+      } else {
+        const body = {
+          context: { client: Object.assign({}, Y.YOUTUBE_CLIENT) },
+          videoId: videoId,
+          contentCheckOk: true,
+          racyCheckOk: true
+        };
+        res = await fetchWithTimeout(Y.YOUTUBE_PLAYER_ENDPOINT, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-YouTube-Client-Name': Y.YOUTUBE_CLIENT_NAME_HEADER,
+            'X-YouTube-Client-Version': Y.YOUTUBE_CLIENT_VERSION_HEADER
+          },
+          body: JSON.stringify(body)
+        }, Y.CAPTION_TIMEOUT_MS || 10000);
+      }
+    } catch (err) {
+      const e = new Error((err && err.message) || '网络请求失败');
+      e.retryable = true;
+      e.code = 'youtube_network';
+      throw e;
+    }
+    if (!res || !res.ok) {
+      const e = new Error('HTTP ' + (res && res.status));
+      e.status = (res && res.status) || 0;
+      e.retryable = !e.status || e.status >= 500 || e.status === 429;
+      e.code = 'youtube_http';
+      throw e;
+    }
+    try {
+      return await res.json();
+    } catch (err) {
+      const e = new Error('响应解析失败');
+      e.retryable = true;
+      e.code = 'youtube_network';
+      throw e;
+    }
+  }
+
   async function fetchVideoData(videoId) {
-    const body = {
-      context: { client: Object.assign({}, Y.YOUTUBE_CLIENT) },
-      videoId: videoId,
-      contentCheckOk: true,
-      racyCheckOk: true
-    };
-    const res = await fetchWithTimeout(Y.YOUTUBE_PLAYER_ENDPOINT, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-YouTube-Client-Name': Y.YOUTUBE_CLIENT_NAME_HEADER,
-        'X-YouTube-Client-Version': Y.YOUTUBE_CLIENT_VERSION_HEADER
-      },
-      body: JSON.stringify(body)
-    }, Y.CAPTION_TIMEOUT_MS || 10000);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const json = await res.json();
-    const details = (json && json.videoDetails) || {};
-    const tracks = (json && json.captions && json.captions.playerCaptionsTracklistRenderer &&
-      json.captions.playerCaptionsTracklistRenderer.captionTracks) || [];
-    const micro = (json && json.microformat && json.microformat.playerMicroformatRenderer) || {};
-    return {
-      videoId: videoId,
-      title: String(details.title || micro.title && (micro.title.simpleText || micro.title) || getTitleFallback()),
-      description: String(details.shortDescription || ''),
-      tracks: Array.isArray(tracks) ? tracks.filter(function (t) { return t && t.baseUrl; }) : [],
-      isLive: !!(details.isLive || details.isLiveContent || (micro.liveBroadcastDetails && micro.liveBroadcastDetails.isLiveNow)),
-      fetchedAt: Date.now()
-    };
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const json = await fetchInnerTubePlayer(videoId);
+        const data = Y.normalizePlayerResponse
+          ? Y.normalizePlayerResponse(json, videoId, getTitleFallback)
+          : null;
+        if (data) return data;
+        const mismatch = new Error('视频数据不匹配');
+        mismatch.retryable = true;
+        throw mismatch;
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0 && (!err || err.retryable !== false)) {
+          await delayMs(Y.YOUTUBE_RETRY_DELAY_MS != null ? Y.YOUTUBE_RETRY_DELAY_MS : 150);
+          continue;
+        }
+        break;
+      }
+    }
+    // Fallback: the page itself already embeds ytInitialPlayerResponse in an inline script.
+    if (Y.readPagePlayerResponse) {
+      const fallback = Y.readPagePlayerResponse(document, window, videoId, getTitleFallback);
+      if (fallback) return fallback;
+    }
+    const e = new Error((lastErr && lastErr.message) || '获取视频数据失败');
+    e.code = (lastErr && lastErr.code) || 'youtube_network';
+    e.retryable = true;
+    throw e;
   }
 
   function getEnglishTrackCandidates(tracks) {
@@ -380,33 +503,39 @@
   // ---------------------------------------------------------------------------
   // Pipeline entry: load data, choose captions or ASR, start dubbing
   // ---------------------------------------------------------------------------
-  async function loadVideoDataAndMaybeStart(sid) {
+  async function loadVideoDataAndMaybeStart(sid, epoch) {
+    const myEpoch = epoch != null ? epoch : intentEpoch;
     const vid = state.videoId;
     if (!vid) return;
+    if (!loadStillWanted(sid, myEpoch)) return;
     let data;
     try {
       data = await fetchVideoData(vid);
     } catch (err) {
-      if (sid !== session) return;
-      data = {
-        videoId: vid,
-        title: getTitleFallback(),
-        description: '',
-        tracks: [],
-        isLive: false,
-        fetchError: String((err && err.message) || err)
-      };
-      recordError('youtube_data', '获取视频字幕信息失败，将按无字幕处理：' + data.fetchError);
+      if (sid !== session || myEpoch !== intentEpoch) return;
+      if (!loadStillWanted(sid, myEpoch)) return;
+      const detail = String((err && err.message) || err);
+      // 网络/接口失败不等于「没有英文字幕」：明确报错并允许重试，避免静默落到 ASR。
+      const network = !err || err.code === 'youtube_network' || /network|offline|timeout|Failed to fetch/i.test(detail);
+      setFatalError(
+        network ? 'youtube_network' : 'youtube_data',
+        (network ? '获取视频字幕信息失败（网络异常），请检查网络后重试：' : '获取视频字幕信息失败，请稍后重试：') + detail,
+        { detail: detail }
+      );
+      return;
     }
-    if (sid !== session) return;
+    if (sid !== session || myEpoch !== intentEpoch) return;
+    if (!loadStillWanted(sid, myEpoch)) return;
     currentData = data;
     dataLoaded = true;
-    await applyDataAndRun(sid);
+    await applyDataAndRun(sid, myEpoch);
   }
 
-  async function applyDataAndRun(sid) {
+  async function applyDataAndRun(sid, epoch) {
+    const myEpoch = epoch != null ? epoch : intentEpoch;
     const data = currentData;
     if (!data || !state.videoId) return;
+    if (sid !== session || myEpoch !== intentEpoch) return;
     state.title = data.title || getTitleFallback();
     state.description = data.description || '';
     const lang = Y.detectVideoLanguage(data.tracks, state.title + ' ' + state.description);
@@ -449,7 +578,8 @@
     // Read storage fresh before the auth preflight. This avoids a stale empty key in the
     // content script if a popup save happened while storage events/messages were missed.
     await reloadSettingsFromStorage();
-    if (sid !== session) return;
+    if (sid !== session || myEpoch !== intentEpoch) return;
+    if (!loadStillWanted(sid, myEpoch)) return;
     if (!hasApiKey()) {
       setFatalError('auth', '未填写 GLM API Key，请在扩展 popup 中填写并保存');
       return;
@@ -461,7 +591,8 @@
     for (let i = 0; i < candidates.length; i++) {
       const cand = candidates[i];
       const cues = await fetchCuesForTrack(cand.track);
-      if (sid !== session) return;
+      if (sid !== session || myEpoch !== intentEpoch) return;
+      if (!loadStillWanted(sid, myEpoch)) return;
       if (!cues || !cues.length) continue;
       const units = Y.buildUnits(cues, { videoDuration: finiteVideoDuration() });
       if (units && units.length) {
@@ -469,7 +600,8 @@
         break;
       }
     }
-    if (sid !== session) return;
+    if (sid !== session || myEpoch !== intentEpoch) return;
+    if (!loadStillWanted(sid, myEpoch)) return;
 
     if (chosen) {
       // Only persist "enabled" after the key preflight and caption path succeeded. A failed
@@ -488,9 +620,16 @@
     startAsr();
   }
 
+  async function fetchPublicSettings() {
+    const resp = await bgSend({ type: M.GET_PUBLIC_SETTINGS });
+    if (!resp || !resp.ok || !resp.settings) return null;
+    return normalizePublicSettings(resp.settings);
+  }
+
   async function reloadSettingsFromStorage() {
     try {
-      const next = await Y.getSettings();
+      const next = await fetchPublicSettings();
+      if (!next) return false;
       settings = next;
       if (scheduler) scheduler.setBaseRate(settings.baseRate);
       return true;
@@ -500,8 +639,7 @@
   }
 
   function hasApiKey() {
-    const raw = String(settings.apiKey || '');
-    return !!(Y.normalizeApiKey ? Y.normalizeApiKey(raw) : raw.trim());
+    return !!settings.hasApiKey;
   }
 
   function setUnsupported() {
@@ -524,13 +662,14 @@
   function setFatalError(code, message, extra) {
     const opts = extra || {};
     if (state.fatal && state.fatal.code === code && state.fatal.message === message && !opts.force) return;
+    nextIntentEpoch();
     state.fatal = { code: code || 'error', message: message || '未知错误' };
     state.status = 'error';
     state.message = state.fatal.message;
     state.asrNeedsGesture = !!opts.asrGesture;
     state.currentSentence = '';
     // Abandon queued/in-flight translations for the old epoch.
-    translationState = makeTranslationState();
+    resetTranslationQueue();
     if (scheduler) scheduler.setActive(false); // cancels TTS via onStop
     cancelTts('fatal');
     stopAsrCapture();
@@ -544,10 +683,13 @@
   // TTS proxy (content -> background -> offscreen speechSynthesis)
   // ---------------------------------------------------------------------------
   function cancelTts(reason) {
-    const had = ttsState.active || ttsState.id != null;
     ttsState = makeTtsState();
-    if (had) bgSend({ type: M.TTS_CANCEL }).then(function () {});
-    if (reason !== 'keep') state.currentSentence = '';
+    if (reason !== 'keep') {
+      state.currentSentence = '';
+      // Always notify SW/offscreen: an in-flight prefetch may still be synthesizing after the
+      // current sentence ended, and it must be aborted with the playback channel.
+      bgSend({ type: M.TTS_CANCEL }).then(function () {});
+    }
   }
 
   function handleTtsEvent(msg) {
@@ -694,7 +836,6 @@
   function startCaptions(units, kind) {
     state.mode = MODE.CAPTIONS;
     state.captionKind = kind;
-    state.manualOriginal = false;
     state.fatal = null;
     state.asrNeedsGesture = false;
     state.nonEnglish = false;
@@ -702,7 +843,7 @@
     state.message = kind === 'manual' ? '字幕模式（英文人工字幕）' : '字幕模式（英文自动字幕）';
     state.currentSentence = '';
     state.currentOriginal = '';
-    translationState = makeTranslationState();
+    resetTranslationQueue();
     asr = makeAsrState();
     if (scheduler) {
       scheduler.setActive(false);
@@ -729,6 +870,7 @@
       broadcastState();
       return;
     }
+    nextIntentEpoch();
     state.fatal = null;
     state.asrNeedsGesture = false;
     state.manualOriginal = false;
@@ -751,7 +893,7 @@
 
     if (state.mode === MODE.CAPTIONS && scheduler && scheduler.units.length) {
       saveEnabledPreference(true);
-      translationState = makeTranslationState();
+      resetTranslationQueue();
       for (let i = 0; i < scheduler.units.length; i++) {
         const u = scheduler.units[i];
         if (u.translation) {
@@ -785,6 +927,7 @@
 
   function retryPipeline() {
     if (!state.videoId) return;
+    nextIntentEpoch();
     if (!state.totalEnabled) {
       state.totalEnabled = true;
     }
@@ -807,7 +950,7 @@
       runDataAndStart();
       return;
     }
-    if (!dataLoaded) runLoadDataAndStart();
+    if (!dataLoaded || !currentData) runLoadDataAndStart();
   }
 
   // Handle control-bar button clicks: Chinese dubbing <-> original audio.
@@ -816,6 +959,7 @@
     if (state.status === 'error') {
       // Error state: first click switches back to original (audio is already restored),
       // clears the blocking error so the popup can offer Retry.
+      nextIntentEpoch();
       state.fatal = null;
       state.asrNeedsGesture = false;
       state.manualOriginal = true;
@@ -855,11 +999,13 @@
     const next = !!original;
     if (next) {
       if (state.manualOriginal) return;
+      nextIntentEpoch();
       state.manualOriginal = true;
       state.fatal = null;
       state.asrNeedsGesture = false;
       if (scheduler) scheduler.setManualOriginal(true);
       cancelTts('manual-original');
+      resetTranslationQueue();
       stopAsrCapture();
       state.status = 'idle';
       state.message = state.nonEnglish ? '非英文视频' : '已切回原声（手动切回后保持原声，点击按钮可切回中文配音）';
@@ -878,6 +1024,7 @@
   function handleSetTotalEnabled(enabled) {
     const next = !!enabled;
     if (!next) {
+      nextIntentEpoch();
       saveEnabledPreference(false);
       state.totalEnabled = false;
       state.fatal = null;
@@ -889,7 +1036,7 @@
       state.message = state.nonEnglish ? '非英文视频' : '';
       state.currentSentence = '';
       state.currentOriginal = '';
-      translationState = makeTranslationState();
+      resetTranslationQueue();
       if (scheduler) {
         scheduler.setActive(false);
         scheduler.setManualOriginal(false);
@@ -943,19 +1090,32 @@
       ts.inflight.add(idx);
       ts.activeCount += 1;
       (function (unitIndex, unitText) {
+        translationSeq += 1;
+        const requestId = 'tr-' + session + '-' + translationSeq;
+        ts.requestIds.add(requestId);
+        const startedAt = Date.now();
         bgSend({
           type: M.TRANSLATE,
+          requestId: requestId,
+          epoch: intentEpoch,
           videoId: state.videoId,
           text: unitText,
           title: state.title || '',
           description: state.description || ''
         }).then(function (resp) {
+          ts.requestIds.delete(requestId);
+          observeTranslateRoundtrip(startedAt, resp);
           if (sid !== session || ts !== translationState) return;
           ts.inflight.delete(unitIndex);
           ts.activeCount = Math.max(0, ts.activeCount - 1);
           if (resp && resp.ok && resp.translation) {
             if (scheduler) scheduler.markUnit(unitIndex, 'ready', resp.translation);
             broadcastState();
+          } else if (resp && resp.error && resp.error.code === 'cancelled') {
+            // Cancelled by a newer user intent/seek; leave the unit re-requestable.
+            if (scheduler && scheduler.units[unitIndex] && scheduler.units[unitIndex].status === 'translating') {
+              scheduler.units[unitIndex].status = 'new';
+            }
           } else {
             const err = (resp && resp.error) || { code: 'translate_failed', message: '翻译失败' };
             if (err.code === 'auth') {
@@ -999,9 +1159,27 @@
     bgSend({
       type: M.ASR_SET_ACTIVE,
       captureId: asr.captureId,
+      epoch: asr.epoch,
       active: !!active,
       baseVideoTime: videoEl ? videoEl.currentTime : 0,
       rate: videoEl ? videoEl.playbackRate : 1
+    }).then(function () {});
+  }
+
+  // Invalidate any queued/in-flight ASR chunks and the current capture segment, then keep
+  // using the same captureId with a fresh epoch. Old results are dropped by epoch on every hop.
+  function resetAsrStream(reason) {
+    if (state.mode !== MODE.ASR || !asr.captureId) return;
+    asr.epoch = nextAsrEpoch();
+    asr.lastStart = 0;
+    asr.lastErrSig = '';
+    bgSend({
+      type: M.ASR_RESET,
+      captureId: asr.captureId,
+      epoch: asr.epoch,
+      baseVideoTime: videoEl ? videoEl.currentTime : 0,
+      rate: videoEl ? videoEl.playbackRate : 1,
+      active: false
     }).then(function () {});
   }
 
@@ -1029,7 +1207,7 @@
   function startAsr() {
     if (state.mode !== MODE.ASR) {
       // Fresh entry into ASR mode.
-      translationState = makeTranslationState();
+      resetTranslationQueue();
       if (scheduler) {
         scheduler.setActive(false);
         scheduler.setManualOriginal(false);
@@ -1067,6 +1245,7 @@
     const capId = Y.nextLocalId('cap');
     asr = makeAsrState();
     asr.captureId = capId;
+    asr.epoch = nextAsrEpoch();
     state.asrNeedsGesture = false;
     applyMuteState();
     updateControlButton();
@@ -1077,6 +1256,7 @@
     bgSend({
       type: M.START_ASR,
       captureId: capId,
+      epoch: asr.epoch,
       baseVideoTime: videoEl ? videoEl.currentTime : 0,
       rate: videoEl ? videoEl.playbackRate : 1,
       active: active
@@ -1112,6 +1292,7 @@
     const capId = Y.nextLocalId('cap');
     asr = makeAsrState();
     asr.captureId = capId;
+    asr.epoch = nextAsrEpoch();
     applyMuteState();
     updateControlButton();
     broadcastState();
@@ -1121,6 +1302,7 @@
       type: M.START_ASR_WITH_STREAM,
       streamId: streamId,
       captureId: capId,
+      epoch: asr.epoch,
       baseVideoTime: videoEl ? videoEl.currentTime : 0,
       rate: videoEl ? videoEl.playbackRate : 1,
       active: active
@@ -1138,10 +1320,11 @@
     });
   }
 
-  function handleAsrError(err, fatal, captureId) {
+  function handleAsrError(err, fatal, captureId, epoch) {
     const e = err || { code: 'asr_error', message: 'ASR 识别失败' };
     if (!asr.captureId) return;
     if (captureId && captureId !== asr.captureId) return;
+    if (epoch != null && Number(epoch) !== Number(asr.epoch)) return;
     const code = e.code || 'asr_error';
     const rawMessage = e.message || '未知错误';
     const sig = code + '|' + rawMessage + '|' + asr.captureId;
@@ -1173,6 +1356,7 @@
   function handleAsrCaptureStarted(msg) {
     if (!msg || msg.type !== M.ASR_CAPTURE_STARTED) return;
     if (state.mode !== MODE.ASR || !asr.captureId || msg.captureId !== asr.captureId) return;
+    if (msg.epoch != null && Number(msg.epoch) !== Number(asr.epoch)) return;
     if (!asr.started) {
       asr.started = true;
       setAsrListeningMessage();
@@ -1186,6 +1370,7 @@
   function handleAsrResult(msg) {
     if (!msg) return;
     if (state.mode !== MODE.ASR || !asr.captureId || msg.captureId !== asr.captureId || !asr.started) return;
+    if (msg.epoch != null && Number(msg.epoch) !== Number(asr.epoch)) return;
     if (!state.totalEnabled || state.manualOriginal || state.fatal || state.nonEnglish) return;
     if (adActive) return;
     if (videoEl && (videoEl.paused || videoEl.ended)) return;
@@ -1218,9 +1403,9 @@
   // Ads / player events / navigation
   // ---------------------------------------------------------------------------
   function isAdShowing() {
-    const p = document.querySelector('#movie_player') || playerEl;
+    const p = document.querySelector(DOM.player) || playerEl;
     if (!p) return false;
-    return p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting');
+    return p.classList.contains(DOM.adShowingClass) || p.classList.contains(DOM.adInterruptingClass);
   }
 
   // The main-video currentTime, but only when the media element is provably on the content
@@ -1314,6 +1499,7 @@
 
   function resetSession() {
     session += 1;
+    nextIntentEpoch();
     sessionVideoId = null;
     if (scheduler) {
       scheduler.setActive(false); // cancels TTS via onStop
@@ -1333,7 +1519,7 @@
       bgSend({ type: M.STOP_ASR, captureId: oldId }).then(function () {});
     }
     asr = makeAsrState();
-    translationState = makeTranslationState();
+    resetTranslationQueue();
 
     if (videoEl && state.appliedMute) {
       try { videoEl.muted = !!state.userMuted; } catch (e) {}
@@ -1367,16 +1553,18 @@
 
   function runLoadDataAndStart() {
     const sid = session;
-    loadVideoDataAndMaybeStart(sid).catch(function (err) {
-      if (sid !== session) return;
+    const epoch = intentEpoch;
+    loadVideoDataAndMaybeStart(sid, epoch).catch(function (err) {
+      if (sid !== session || epoch !== intentEpoch) return;
       setFatalError('internal', '加载视频字幕流程出错：' + String((err && err.message) || err));
     });
   }
 
   function runDataAndStart() {
     const sid = session;
-    applyDataAndRun(sid).catch(function (err) {
-      if (sid !== session) return;
+    const epoch = intentEpoch;
+    applyDataAndRun(sid, epoch).catch(function (err) {
+      if (sid !== session || epoch !== intentEpoch) return;
       setFatalError('internal', '处理视频数据出错：' + String((err && err.message) || err));
     });
   }
@@ -1408,6 +1596,7 @@
     v.addEventListener('pause', function (ev) {
       if (ev.target !== videoEl) return;
       if (scheduler) scheduler.setPaused(true);
+      if (state.mode === MODE.ASR) resetAsrStream('pause');
       syncAsrCaptureWithPlayback();
       broadcastState();
     });
@@ -1416,12 +1605,12 @@
       const tt = trustedMainTime();
       if (tt == null) return; // ad-source seeking is not a content seek
       if (scheduler) scheduler.seeked(tt);
+      resetTranslationQueue();
       if (state.mode === MODE.ASR) {
         // ASR units are anchored to wall-clock arrival; clear them and restart from the new position.
         if (scheduler) scheduler.loadUnits([]);
-        translationState = makeTranslationState();
-        asr.lastStart = 0;
-        if (asr.started && asr.captureId) sendAsrSetActive(false);
+        resetAsrStream('seek');
+        syncAsrCaptureWithPlayback();
       }
       broadcastState();
     });
@@ -1453,12 +1642,12 @@
   }
 
   function ensureVideoElement() {
-    const p = document.querySelector('#movie_player') || document.getElementById('movie_player');
+    const p = document.querySelector(DOM.player) || document.getElementById(DOM.playerId);
     if (p) {
       playerEl = p;
       ensurePlayerAdObserver();
     }
-    const v = document.querySelector('#movie_player video.html5-main-video') || document.querySelector('video');
+    const v = document.querySelector(DOM.video) || document.querySelector(DOM.videoFallback);
     if (v && v !== videoEl) {
       videoEl = v;
       state.userMuted = !!v.muted;
@@ -1492,8 +1681,8 @@
   // Settings sync
   // ---------------------------------------------------------------------------
   async function refreshSettings() {
-    let next;
-    try { next = await Y.getSettings(); } catch (e) { return; }
+    const next = await fetchPublicSettings();
+    if (!next) return;
     const prev = Object.assign({}, settings);
     settings = next;
     handleSettingsApplied(prev);
@@ -1503,9 +1692,9 @@
   function handleSettingsApplied(prev) {
     if (scheduler) scheduler.setBaseRate(settings.baseRate);
     if (!prev) return;
-    const apiChanged = prev.apiKey !== settings.apiKey;
+    const apiChanged = prev.hasApiKey !== settings.hasApiKey;
     const asrChanged = prev.asrFallbackEnabled !== settings.asrFallbackEnabled;
-    if (apiChanged && settings.apiKey && state.fatal && state.fatal.code === 'auth' &&
+    if (apiChanged && settings.hasApiKey && state.fatal && state.fatal.code === 'auth' &&
       state.totalEnabled && !state.manualOriginal) {
       activateCurrentPipeline();
       return;
@@ -1548,7 +1737,7 @@
       return false;
     }
     if (type === M.ASR_ERROR) {
-      handleAsrError(msg.error || { code: 'asr_error', message: 'ASR 识别失败' }, !!msg.fatal, msg.captureId);
+      handleAsrError(msg.error || { code: 'asr_error', message: 'ASR 识别失败' }, !!msg.fatal, msg.captureId, msg.epoch);
       return false;
     }
     if (type === M.GET_STATE) {
@@ -1588,10 +1777,9 @@
   // ---------------------------------------------------------------------------
   async function boot() {
     try {
-      settings = await Y.getSettings();
-    } catch (e) {
-      settings = Object.assign({}, Y.DEFAULT_SETTINGS);
-    }
+      const next = await fetchPublicSettings();
+      if (next) settings = next;
+    } catch (e) { /* keep defaults until SW answers */ }
     scheduler = new Y.DubScheduler({
       baseRate: settings.baseRate,
       callbacks: {
@@ -1604,11 +1792,6 @@
       }
     });
     scheduler.setBaseRate(settings.baseRate);
-    Y.onSettingsChanged(function (next, prev) {
-      settings = next;
-      handleSettingsApplied(prev);
-      broadcastState();
-    });
 
     document.addEventListener('yt-navigate-finish', function () { setTimeout(handleUrlNavigation, 0); });
     window.addEventListener('popstate', function () { setTimeout(handleUrlNavigation, 0); });

@@ -327,3 +327,67 @@ def test_disconnected_waiter_is_evicted_not_synthesized():
         assert len(engine.calls) == 1, f"僵尸请求应被驱逐，实际合成了 {len(engine.calls)} 次"
     finally:
         server.should_exit = True
+
+
+def test_disconnect_during_synthesis_returns_499(monkeypatch):
+    """合成期间客户端断开：完成合成后不再发送响应体（499）。"""
+    from starlette.requests import Request
+
+    calls = {"n": 0}
+
+    async def fake_is_disconnected(self):
+        calls["n"] += 1
+        # 第 1 次：等锁前检查（未断开）；第 2 次：进锁后检查（未断开）；
+        # 第 3 次：合成完成后检查 → 已断开。
+        return calls["n"] >= 3
+
+    monkeypatch.setattr(Request, "is_disconnected", fake_is_disconnected)
+    engine = FakeEngine()
+    client = TestClient(create_app(engine))
+    r = client.post("/tts", json=valid_body())
+    assert r.status_code == 499
+    assert "断开" in r.json()["error"]
+    assert len(engine.calls) == 1
+    assert calls["n"] >= 3
+
+
+# ---------- /ref 引用缓存（P1-3） ----------
+
+def test_ref_upload_returns_hash_and_tts_reuses_ref_id():
+    engine, client = make_client()
+    b64 = b64_wav(5.0)
+    up = client.post("/ref", json={"ref_audio_b64": b64})
+    assert up.status_code == 200
+    ref_id = up.json()["ref_id"]
+    assert re.fullmatch(r"[0-9a-f]{64}", ref_id)
+    assert up.json()["bytes"] > 0
+
+    body = valid_body()
+    body.pop("ref_audio_b64")
+    body["ref_id"] = ref_id
+    resp = client.post("/tts", json=body)
+    assert resp.status_code == 200
+    assert len(engine.calls) == 1
+    assert engine.calls[0]["ref_len"] == len(base64.b64decode(b64))
+
+    # 相同内容上传得到相同 ref_id，不无限增长缓存
+    up2 = client.post("/ref", json={"ref_audio_b64": b64})
+    assert up2.json()["ref_id"] == ref_id
+
+
+def test_ref_upload_rejects_bad_or_short_audio():
+    _, client = make_client()
+    assert client.post("/ref", json={}).status_code == 400
+    assert client.post("/ref", json={"ref_audio_b64": "!!!"}).status_code == 400
+    assert client.post("/ref", json={"ref_audio_b64": b64_wav(1.0)}).status_code == 400
+
+
+def test_tts_unknown_ref_id_is_rejected_without_engine_call():
+    engine, client = make_client()
+    body = valid_body()
+    body.pop("ref_audio_b64")
+    body["ref_id"] = "0" * 64
+    resp = client.post("/tts", json=body)
+    assert resp.status_code == 400
+    assert "参考音频" in resp.json()["error"]
+    assert engine.calls == []

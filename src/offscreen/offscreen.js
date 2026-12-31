@@ -14,38 +14,142 @@
   const ASR = Y.ASR;
 
   // ---------------------------------------------------------------------------
-  // TTS: BYOK natural providers (MiniMax / 豆包 / 智谱 / Azure) + browser fallback.
+  // TTS: per-tab TTSManager instances (natural providers + browser fallback).
+  // Preview uses its own manager/event channel so popup audition never preempts a tab.
   // ---------------------------------------------------------------------------
-  let currentTtsTabId = null;
   const providerFetch = typeof fetch === 'function' ? fetch.bind(globalThis) : null;
+  let ttsSettings = Y.normalizeTtsSettings(Y.DEFAULT_SETTINGS);
 
-  function sendTtsEvent(ev) {
+  // ---------------------------------------------------------------------------
+  // Observability (P2-1): bounded metrics ring for TTS events. Guarded so the
+  // node test harness (which does not load metrics.js) keeps working.
+  // ---------------------------------------------------------------------------
+  const metrics = typeof Y.createMetricsStore === 'function'
+    ? Y.createMetricsStore({ maxSamples: 120, maxEvents: 60 })
+    : null;
+  // utterance id -> start timestamp（有界：end/error 时删除，上限 64 防泄漏）
+  const speechStarts = new Map();
+  const SPEECH_STARTS_MAX = 64;
+
+  function observeTtsEvent(ev, provider) {
+    if (!metrics || !ev || !ev.id) return;
+    const event = String(ev.event || '');
+    if (event === 'start') {
+      if (speechStarts.size >= SPEECH_STARTS_MAX) {
+        const oldest = speechStarts.keys().next();
+        if (!oldest.done) speechStarts.delete(oldest.value);
+      }
+      speechStarts.set(ev.id, Date.now());
+      metrics.inc('tts_start');
+      return;
+    }
+    if (event !== 'end' && event !== 'error') return;
+    const startedAt = speechStarts.get(ev.id);
+    speechStarts.delete(ev.id);
+    const errCode = ev.error && ev.error.code ? String(ev.error.code) : '';
+    if (event === 'error') {
+      metrics.inc('tts_error');
+      metrics.event('tts_error', errCode || (ev.error && ev.error.message) || 'unknown');
+      if (startedAt) metrics.observe('tts_speech_ms', Date.now() - startedAt, { error: 1, provider: provider || '' });
+      return;
+    }
+    metrics.inc('tts_end');
+    if (startedAt) metrics.observe('tts_speech_ms', Date.now() - startedAt, { provider: provider || '' });
+  }
+
+  function tabKey(tabId) {
+    return tabId == null ? '__global__' : String(tabId);
+  }
+
+  function sendTtsEventFor(tabId, manager, ev) {
+    observeTtsEvent(ev, manager && manager.usedProvider);
     const msg = {
       type: M.OFFSCREEN_TTS_EVENT,
-      tabId: currentTtsTabId,
+      tabId: tabId == null ? null : tabId,
       id: ev.id,
       event: ev.event,
       error: ev.error || null,
-      provider: ttsManager.usedProvider || null
+      provider: (manager && manager.usedProvider) || null
     };
     try {
       chrome.runtime.sendMessage(msg, function () { void chrome.runtime.lastError; });
     } catch (e) { /* extension shutting down */ }
   }
 
-  let ttsSettings = Y.normalizeTtsSettings(Y.DEFAULT_SETTINGS);
-  const ttsManager = new Y.TTSManager({
-    settings: ttsSettings,
-    fetchFn: providerFetch,
-    onEvent: sendTtsEvent
-  });
-  const browserTts = ttsManager.browser;
+  const ttsManagers = new Map(); // tabKey -> { tabId, manager }
+
+  function createManager(tabId, onEvent) {
+    return new Y.TTSManager({
+      settings: Y.normalizeTtsSettings(Object.assign({}, ttsSettings)),
+      fetchFn: providerFetch,
+      onEvent: onEvent
+    });
+  }
+
+  function getTtsEntry(tabId, create) {
+    const key = tabKey(tabId);
+    let entry = ttsManagers.get(key);
+    if (!entry && create) {
+      const manager = createManager(tabId, function (ev) { sendTtsEventFor(tabId, manager, ev); });
+      entry = { tabId: tabId, manager: manager };
+      ttsManagers.set(key, entry);
+    }
+    return entry || null;
+  }
+
+  function releaseTtsEntry(tabId) {
+    const key = tabKey(tabId);
+    const entry = ttsManagers.get(key);
+    if (!entry) return;
+    try { entry.manager.cancel(); } catch (e) {}
+    ttsManagers.delete(key);
+  }
+
+  let previewManager = null;
+  function getPreviewManager() {
+    if (!previewManager) {
+      // No-op event handler: preview audio/events never touch tab schedulers.
+      previewManager = createManager(null, function () {});
+    }
+    previewManager.setSettings(Y.normalizeTtsSettings(Object.assign({}, ttsSettings)));
+    return previewManager;
+  }
+
+  const voiceBrowser = new Y.BrowserSpeechTTS({});
 
   // Offscreen documents have no chrome.storage: the service worker pushes TTS settings on
   // change (OFFSCREEN_APPLY_TTS_SETTINGS) and answers the boot-time OFFSCREEN_GET_SETTINGS.
-  function applyTtsSettings(payload) {
-    ttsSettings = Y.normalizeTtsSettings(payload || {});
-    ttsManager.setSettings(ttsSettings);
+  function applyTtsSettings(payload, partial) {
+    if (partial) {
+      ttsSettings = Y.normalizeTtsSettings(Object.assign({}, ttsSettings, payload || {}));
+    } else {
+      ttsSettings = Y.normalizeTtsSettings(payload || {});
+    }
+    ttsManagers.forEach(function (entry) {
+      try { entry.manager.setSettings(Y.normalizeTtsSettings(Object.assign({}, ttsSettings))); } catch (e) {}
+    });
+    if (previewManager) {
+      try { previewManager.setSettings(Y.normalizeTtsSettings(Object.assign({}, ttsSettings))); } catch (e) {}
+    }
+  }
+
+  function activeStateSnapshot() {
+    let fallback = null;
+    let active = null;
+    ttsManagers.forEach(function (entry) {
+      const st = entry.manager.getState();
+      if (!fallback) fallback = st;
+      if (st.active && !active) active = st;
+    });
+    if (active) return active;
+    if (previewManager) {
+      const pst = previewManager.getState();
+      if (pst.active) return pst;
+      if (!fallback) fallback = pst;
+    }
+    if (fallback) return fallback;
+    const defaultManager = createManager(null, function () {});
+    return defaultManager.getState();
   }
 
   // Boot: pull current TTS settings from the service worker. Message handlers that depend
@@ -154,6 +258,7 @@
       type: M.OFFSCREEN_ASR_CHUNK,
       tabId: state.tabId,
       captureId: state.captureId,
+      epoch: state.epoch,
       index: state.chunkIndex,
       startMs: chunk.startMs,
       endMs: chunk.endMs,
@@ -166,7 +271,7 @@
 
   async function startCapture(msg) {
     const tabId = msg.tabId;
-    stopCapture(null);
+    stopCapture(tabId);
     if (!msg.streamId) {
       return { ok: false, code: 'asr_capture_failed', error: '缺少标签页音频流 ID' };
     }
@@ -206,6 +311,7 @@
       const state = {
         tabId: tabId,
         captureId: msg.captureId || Y.nextLocalId('cap'),
+        epoch: Number(msg.epoch) || 0,
         stream: stream,
         ctx: ctx,
         source: source,
@@ -276,10 +382,10 @@
     const type = msg.type;
 
     if (type === M.OFFSCREEN_TTS_SPEAK) {
-      currentTtsTabId = msg.tabId != null ? msg.tabId : null;
       bootSettingsPromise.then(function () {
         try {
-          ttsManager.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: msg.voiceName || '', slotSec: msg.slotSec });
+          const entry = getTtsEntry(msg.tabId, true);
+          entry.manager.speak({ id: msg.id, text: msg.text, rate: msg.rate, voiceName: msg.voiceName || '', slotSec: msg.slotSec });
           sendResponse({ ok: true });
         } catch (e) {
           sendResponse({ ok: false, error: (e && e.message) || String(e) });
@@ -289,19 +395,40 @@
     }
 
     if (type === M.OFFSCREEN_TTS_PAUSE) {
-      ttsManager.pause();
+      if (msg.tabId == null) {
+        ttsManagers.forEach(function (entry) { try { entry.manager.pause(); } catch (e) {} });
+      } else {
+        const entry = getTtsEntry(msg.tabId, false);
+        if (entry) entry.manager.pause();
+      }
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_RESUME) {
-      ttsManager.resume();
+      if (msg.tabId == null) {
+        ttsManagers.forEach(function (entry) { try { entry.manager.resume(); } catch (e) {} });
+      } else {
+        const entry = getTtsEntry(msg.tabId, false);
+        if (entry) entry.manager.resume();
+      }
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_CANCEL) {
-      ttsManager.cancel();
+      if (msg.tabId != null) {
+        if (msg.release) {
+          releaseTtsEntry(msg.tabId);
+        } else {
+          const entry = getTtsEntry(msg.tabId, false);
+          if (entry) entry.manager.cancel();
+        }
+      } else {
+        ttsManagers.forEach(function (entry) { try { entry.manager.cancel(); } catch (e) {} });
+        if (msg.release) ttsManagers.clear();
+        if (previewManager) { try { previewManager.cancel(); } catch (e) {} }
+      }
       sendResponse({ ok: true });
       return false;
     }
@@ -309,7 +436,7 @@
     if (type === M.OFFSCREEN_GET_VOICES) {
       (async function () {
         try {
-          const voices = await browserTts.getVoices();
+          const voices = await voiceBrowser.getVoices();
           sendResponse({ ok: true, voices: voices });
         } catch (e) {
           sendResponse({ ok: false, voices: [], error: (e && e.message) || String(e) });
@@ -319,10 +446,10 @@
     }
 
     if (type === M.OFFSCREEN_TTS_PREFETCH) {
-      currentTtsTabId = msg.tabId != null ? msg.tabId : null;
       bootSettingsPromise.then(function () {
         try {
-          ttsManager.prefetch({ text: msg.text, rate: msg.rate, voiceName: msg.voiceName || '' });
+          const entry = getTtsEntry(msg.tabId, true);
+          entry.manager.prefetch({ text: msg.text, rate: msg.rate, voiceName: msg.voiceName || '' });
           sendResponse({ ok: true });
         } catch (e) {
           sendResponse({ ok: false, error: (e && e.message) || String(e) });
@@ -335,7 +462,7 @@
       (async function () {
         try {
           await bootSettingsPromise;
-          const res = await Y.getProviderVoices(msg.provider, ttsManager.settings, {
+          const res = await Y.getProviderVoices(msg.provider, ttsSettings, {
             fetchFn: providerFetch,
             timeoutMs: msg.timeoutMs
           });
@@ -359,8 +486,8 @@
         let timer = null;
         try {
           await bootSettingsPromise;
-          const settings = Y.normalizeTtsSettings(Object.assign({}, ttsManager.settings, {
-            localEndpoint: msg.endpoint || ttsManager.settings.localEndpoint
+          const settings = Y.normalizeTtsSettings(Object.assign({}, ttsSettings, {
+            localEndpoint: msg.endpoint || ttsSettings.localEndpoint
           }));
           endpoint = settings.localEndpoint;
           if (!providerFetch) throw new Error('当前环境不支持网络请求');
@@ -403,7 +530,7 @@
       (async function () {
         try {
           await bootSettingsPromise;
-          const res = await Y.getProviderVoices('azure', ttsManager.settings, { fetchFn: providerFetch });
+          const res = await Y.getProviderVoices('azure', ttsSettings, { fetchFn: providerFetch });
           sendResponse({
             ok: true,
             voices: (res && res.voices) || [],
@@ -419,30 +546,44 @@
     }
 
     if (type === M.OFFSCREEN_APPLY_TTS_SETTINGS) {
-      applyTtsSettings(msg.settings);
+      applyTtsSettings(msg.settings, !!msg.partial);
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_GET_PROVIDER_STATE) {
       bootSettingsPromise.then(function () {
-        sendResponse(Object.assign({ ok: true }, ttsManager.getState()));
+        sendResponse(Object.assign({ ok: true }, activeStateSnapshot()));
       });
       return true;
     }
 
+    if (type === M.OFFSCREEN_GET_DIAGNOSTICS) {
+      sendResponse({
+        ok: true,
+        diagnostics: {
+          generatedAt: Date.now(),
+          ttsManagers: ttsManagers.size,
+          activeSpeech: speechStarts.size,
+          metrics: metrics ? metrics.snapshot() : null
+        }
+      });
+      return false;
+    }
+
     if (type === M.OFFSCREEN_TTS_RESET_DEGRADED) {
-      ttsManager.resetDegraded();
+      ttsManagers.forEach(function (entry) { try { entry.manager.resetDegraded(); } catch (e) {} });
+      if (previewManager) { try { previewManager.resetDegraded(); } catch (e) {} }
       sendResponse({ ok: true });
       return false;
     }
 
     if (type === M.OFFSCREEN_TTS_PREVIEW) {
-      currentTtsTabId = msg.tabId != null ? msg.tabId : null;
       (async function () {
         try {
           await bootSettingsPromise;
-          const res = await ttsManager.preview({
+          const manager = getPreviewManager();
+          const res = await manager.preview({
             provider: msg.provider || null,
             voiceName: msg.voiceName || '',
             text: msg.text || ''
@@ -486,6 +627,10 @@
         sendResponse({ ok: false, error: 'capture id mismatch' });
         return false;
       }
+      if (msg.epoch != null && Number(msg.epoch) !== state.epoch) {
+        state.epoch = Number(msg.epoch) || 0;
+        state.segmenter.reset();
+      }
       if (msg.active) {
         state.active = true;
         state.captureId = msg.captureId || state.captureId;
@@ -510,9 +655,16 @@
         sendResponse({ ok: false, error: 'capture id mismatch' });
         return false;
       }
+      if (msg.epoch != null) state.epoch = Number(msg.epoch) || 0;
       if (Number.isFinite(Number(msg.baseVideoTime))) state.baseVideoTime = Math.max(0, Number(msg.baseVideoTime));
       if (Number.isFinite(Number(msg.rate)) && Number(msg.rate) > 0) state.rate = Number(msg.rate);
       state.segmenter.reset();
+      if (msg.active === false) {
+        state.active = false;
+        state.segmenter.discard();
+      } else if (msg.active === true) {
+        state.active = true;
+      }
       sendResponse({ ok: true });
       return false;
     }
@@ -522,7 +674,10 @@
 
   // Clean up if the offscreen document is torn down.
   window.addEventListener('pagehide', function () {
-    try { ttsManager.cancel(); browserTts.cancel(); } catch (e) {}
+    ttsManagers.forEach(function (entry) { try { entry.manager.cancel(); } catch (e) {} });
+    ttsManagers.clear();
+    if (previewManager) { try { previewManager.cancel(); } catch (e) {} }
+    try { voiceBrowser.cancel(); } catch (e) {}
     stopCapture(null);
   });
 })();

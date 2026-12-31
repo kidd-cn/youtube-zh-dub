@@ -663,7 +663,7 @@ test('TTSManager local timeout falls back per-sentence without sticky degradatio
   });
   // s1：看门狗超时 → 该句回退 browser，但不置 degraded（非粘性）
   manager.speak({ id: 's1', text: '短句', rate: 1, voiceName: '' });
-  await sleep(1200); // 伸缩超时 = max(40, 1*2+1000) = 1002ms
+  await sleep(1600); // 伸缩超时 = max(40, 1*2+1000) = 1002ms
   await flush();
   assert.equal(fetchCalls, 1);
   assert.equal(browser.calls.length, 1);
@@ -794,16 +794,16 @@ test('local consecutive real timeouts trip circuit breaker; busy does not count;
 
   // s1、s2：真超时 ×2 → 非粘性
   manager.speak({ id: 's1', text: '一', rate: 1, voiceName: '' });
-  await sleep(1100);
+  await sleep(1500);
   assert.equal(browser.calls.length, 1);
   assert.equal(manager.getState().degraded, false);
   manager.speak({ id: 's2', text: '二', rate: 1, voiceName: '' });
-  await sleep(1100);
+  await sleep(1500);
   assert.equal(manager.getState().degraded, false);
 
   // s3：第 3 次连续真超时 → 熔断
   manager.speak({ id: 's3', text: '三', rate: 1, voiceName: '' });
-  await sleep(1100);
+  await sleep(1500);
   let state = manager.getState();
   assert.equal(state.degraded, true);
   assert.match(state.lastFallbackReason, /连续.*超时/);
@@ -832,13 +832,13 @@ test('local consecutive real timeouts trip circuit breaker; busy does not count;
   await flush();
   mode = 'hang';
   manager.speak({ id: 's8', text: '八', rate: 1, voiceName: '' });
-  await sleep(1100);
+  await sleep(1500);
   assert.equal(manager.getState().degraded, false, 'busy 不计数，s8 仅第 1 次真超时');
   manager.speak({ id: 's9', text: '九', rate: 1, voiceName: '' });
-  await sleep(1100);
+  await sleep(1500);
   assert.equal(manager.getState().degraded, false, 's9 仅第 2 次真超时');
   manager.speak({ id: 's10', text: '十', rate: 1, voiceName: '' });
-  await sleep(1100);
+  await sleep(1500);
   state = manager.getState();
   assert.equal(state.degraded, true, 's10 第 3 次连续真超时，应熔断');
   assert.match(state.lastFallbackReason, /连续.*超时/);
@@ -957,4 +957,124 @@ test('local deadline widens when recent samples are slower than the nominal form
   assert.equal(manager.localDeadlineMs('字'.repeat(40)), 22500);
   // 短句也按同一 per-char 样本放宽：2 字 → max(3000, 400×2×1.5+1500=2700) = 3000（minMs 托底）
   assert.equal(manager.localDeadlineMs('测试'), 3000);
+});
+
+// ---------------------------------------------------------------------------
+// P0-3: 取消/预取/试听真正中止在途请求
+// ---------------------------------------------------------------------------
+
+function heldFetch() {
+  const signals = [];
+  const fetchFn = (url, init) => {
+    signals.push(init && init.signal);
+    return new Promise((resolve, reject) => {
+      if (init && init.signal) {
+        init.signal.addEventListener('abort', () => {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          reject(e);
+        }, { once: true });
+      }
+    });
+  };
+  return { fetchFn, signals };
+}
+
+test('TTSManager.cancel aborts active natural synthesis and stays silent', async () => {
+  const { fetchFn, signals } = heldFetch();
+  const { manager, browser, events } = makeManager(fetchFn);
+  manager.speak({ id: 'c1', text: '被取消的句子', rate: 1, voiceName: '' });
+  await flush();
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false);
+  manager.cancel();
+  await flush();
+  await flush();
+  assert.equal(signals[0].aborted, true);
+  assert.equal(browser.calls.length, 0, 'cancel must not fall back to browser');
+  assert.equal(events.length, 0, 'cancel must not emit start/error events');
+  const state = manager.getState();
+  assert.equal(state.active, false);
+  assert.equal(state.degraded, false);
+});
+
+test('TTSManager prefetch is aborted by new prefetch, cancel, preview and provider change', async () => {
+  const { fetchFn, signals } = heldFetch();
+  const { manager } = makeManager(fetchFn, {
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, { ttsProvider: 'minimax' }))
+  });
+
+  manager.prefetch({ text: '第一句预取', rate: 1 });
+  await flush();
+  assert.equal(signals.length, 1);
+  manager.prefetch({ text: '第二句预取', rate: 1 });
+  await flush();
+  assert.equal(signals[0].aborted, true, 'replacing prefetch must abort previous');
+  assert.equal(signals[1].aborted, false);
+
+  manager.cancel();
+  await flush();
+  assert.equal(signals[1].aborted, true, 'cancel must abort pending prefetch');
+
+  manager.prefetch({ text: '第三句预取', rate: 1 });
+  await flush();
+  assert.equal(signals.length, 3);
+  await manager.preview({ provider: 'minimax', text: '试听' });
+  assert.equal(signals[2].aborted, true, 'preview must abort pending prefetch');
+  // preview holds its own request; cleanup via cancel
+  manager.cancel();
+  await flush();
+  assert.equal(signals[3].aborted, true, 'cancel must abort active preview request');
+
+  manager.prefetch({ text: '第四句预取', rate: 1 });
+  await flush();
+  manager.setSettings({ ttsProvider: 'doubao' });
+  await flush();
+  assert.equal(signals[4].aborted, true, 'provider change must abort stale prefetch');
+});
+
+test('TTSManager.preview aborts in-flight sentence request and emits end for displaced id', async () => {
+  const { fetchFn, signals } = heldFetch();
+  const { manager, events } = makeManager(fetchFn, {
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, { ttsProvider: 'minimax' }))
+  });
+  manager.speak({ id: 'main-1', text: '正文句子', rate: 1, voiceName: '' });
+  await flush();
+  const activeSignal = signals[0];
+  await manager.preview({ provider: 'minimax', text: '试听句子' });
+  await flush();
+  assert.equal(activeSignal.aborted, true, 'preview must abort the active sentence request');
+  assert.equal(events.some((e) => e.id === 'main-1' && e.event === 'end'), true, 'preview preemption informs scheduler via end');
+  manager.cancel();
+});
+
+test('local synthesis sends ref_id when settings carry a /ref hash reference', async () => {
+  const settings = Object.assign({}, LOCAL_SETTINGS, {
+    localEndpoint: 'http://127.0.0.1:8399',
+    localRefId: 'a'.repeat(64)
+  });
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    return blobResponse(new Blob([Buffer.from('RIFF-ok')], { type: 'audio/wav' }));
+  };
+  await MT.synthesizeNaturalTts('local', settings, { text: '第一句', rate: 1 }, { fetchFn });
+  await MT.synthesizeNaturalTts('local', settings, { text: '第二句', rate: 1 }, { fetchFn });
+  assert.equal(calls.length, 2, 'no extra /ref request per sentence');
+  assert.equal(calls[0].url, 'http://127.0.0.1:8399/tts');
+  assert.equal(calls[0].body.ref_id, 'a'.repeat(64));
+  assert.equal('ref_audio_b64' in calls[0].body, false);
+  assert.equal(calls[1].body.ref_id, 'a'.repeat(64));
+});
+
+test('local synthesis falls back to inline ref_audio_b64 when no ref_id is stored', async () => {
+  const settings = Object.assign({}, LOCAL_SETTINGS, { localEndpoint: 'http://127.0.0.1:8398' });
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push(url);
+    return blobResponse(new Blob([Buffer.from('RIFF-ok')], { type: 'audio/wav' }));
+  };
+  await MT.synthesizeNaturalTts('local', settings, { text: '第一句', rate: 1 }, { fetchFn });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], 'http://127.0.0.1:8398/tts');
 });

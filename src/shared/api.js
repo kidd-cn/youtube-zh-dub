@@ -55,6 +55,33 @@
     return new GlmApiError('auth', message || 'GLM API Key 未填写或无效（401），请在扩展 popup 中填写/检查 Key', { retryable: false, status: 401 });
   }
 
+  function cancelledError(message) {
+    return new GlmApiError('cancelled', message || '请求已取消', { retryable: false });
+  }
+
+  function isAbortError(err) {
+    return !!(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  }
+
+  function linkAbort(source, target) {
+    if (!source || !target) return function () {};
+    if (source.aborted) {
+      try { target.abort(); } catch (e) {}
+      return function () {};
+    }
+    const onAbort = function () {
+      try { target.abort(); } catch (e) {}
+    };
+    try {
+      source.addEventListener('abort', onAbort, { once: true });
+      return function () {
+        try { source.removeEventListener('abort', onAbort); } catch (e) {}
+      };
+    } catch (e) {
+      return function () {};
+    }
+  }
+
   function translateSystemPrompt() {
     return [
       '你是一名专业的英译中口播翻译。把用户给出的英文字幕翻译成自然、口语化的中文，供语音朗读直接使用。',
@@ -217,49 +244,98 @@
     return new GlmApiError('api_error', '智谱 API 请求失败（HTTP ' + status + '）' + (detail ? '：' + detail : ''), { status: status, retryable: false, detail: detail });
   }
 
-  async function fetchWithTimeout(url, options, timeoutMs, fetchImpl) {
+  async function fetchWithTimeout(url, options, timeoutMs, fetchImpl, externalSignal) {
     const f = fetchImpl || fetch;
     const ms = timeoutMs || C.TRANSLATE_TIMEOUT_MS || 15000;
     let timer = null;
     let controller = null;
+    let abortedExternally = !!(externalSignal && externalSignal.aborted);
+    let unlink = function () {};
     const opts = Object.assign({}, options || {});
     if (typeof AbortController !== 'undefined') {
       controller = new AbortController();
       opts.signal = controller.signal;
+      if (externalSignal) {
+        const onExternalAbort = function () {
+          abortedExternally = true;
+          try { controller.abort(); } catch (e) {}
+        };
+        if (externalSignal.aborted) {
+          return Promise.reject(cancelledError());
+        }
+        try {
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+          unlink = function () {
+            try { externalSignal.removeEventListener('abort', onExternalAbort); } catch (e) {}
+          };
+        } catch (e) {}
+      }
       timer = setTimeout(function () { try { controller.abort(); } catch (e) {} }, ms);
     }
     try {
       return await f(url, opts);
     } catch (err) {
-      if (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')) {
+      if (abortedExternally || (externalSignal && externalSignal.aborted)) throw cancelledError();
+      if (isAbortError(err)) {
         throw new GlmApiError('timeout', 'GLM 请求超时（' + Math.round(ms / 1000) + ' 秒），请检查网络/代理后重试', { retryable: true });
       }
       throw new GlmApiError('network', '网络请求失败（无法连接 open.bigmodel.cn）：' + (err && err.message ? err.message : String(err)), { retryable: true });
     } finally {
       if (timer) clearTimeout(timer);
+      // 保留一次性的 externalSignal 监听：响应头到达后 body 读取阶段被取消/超时时，
+      // 仍需要中止底层 fetch。监听器 once=true 且 signal 生命周期随单次请求结束。
     }
   }
 
   // The fetch abort timer stops once response headers arrive; a server can still stall while
   // sending the body. Guard the whole attempt so the MV3 message port always gets a response.
-  function withHardTimeout(promise, ms, label) {
+  // On timeout/cancel the internal abort controller is aborted so the underlying request stops.
+  function withHardTimeout(promise, ms, label, abortController, externalSignal) {
     const limit = ms || C.TRANSLATE_TIMEOUT_MS || 15000;
     return new Promise(function (resolve, reject) {
       let settled = false;
-      const timer = setTimeout(function () {
+      let timer = null;
+      let unlink = function () {};
+      function cleanup() {
+        if (timer) { clearTimeout(timer); timer = null; }
+        unlink();
+      }
+      function finishReject(err, abort) {
         if (settled) return;
         settled = true;
-        reject(new GlmApiError('timeout', (label || 'GLM 请求') + '超时（' + Math.round(limit / 1000) + ' 秒），请检查网络/代理后重试', { retryable: true }));
+        cleanup();
+        reject(err);
+        if (abort && abortController) {
+          try { abortController.abort(); } catch (e) {}
+        }
+      }
+      timer = setTimeout(function () {
+        finishReject(new GlmApiError('timeout', (label || 'GLM 请求') + '超时（' + Math.round(limit / 1000) + ' 秒），请检查网络/代理后重试', { retryable: true }), true);
       }, limit);
+      if (externalSignal) {
+        unlink = linkAbort(externalSignal, abortController);
+        if (externalSignal.aborted) {
+          // 先挂一个空 handler：调用方可能在参数求值阶段就同步触发取消，promise 已经 rejected，
+          // 若不消费会产生 unhandledRejection。
+          try { Promise.resolve(promise).catch(function () {}); } catch (e) {}
+          finishReject(cancelledError(), true);
+          return;
+        }
+        try {
+          externalSignal.addEventListener('abort', function () {
+            finishReject(cancelledError(), true);
+          }, { once: true });
+        } catch (e) {}
+      }
       Promise.resolve(promise).then(function (value) {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         resolve(value);
       }, function (err) {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         reject(err);
       });
     });
@@ -270,20 +346,30 @@
     const retryCount = opts.retryCount != null ? opts.retryCount : (C.RETRY_COUNT != null ? C.RETRY_COUNT : 2);
     const baseDelay = opts.baseDelayMs != null ? opts.baseDelayMs : (C.RETRY_BASE_MS || 600);
     const sleepFn = opts.sleepFn || (U.sleep ? U.sleep : function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); });
+    const signal = opts.signal || null;
+    const deadlineAt = Number.isFinite(Number(opts.deadlineAt)) ? Number(opts.deadlineAt) : null;
     // 默认沿用旧行为：按 retryable 标记决定重试；调用方可传 shouldRetry 进一步收窄
     // （翻译回退链用它排除“模型限流 429”——429 不在同模型上重试，直接换下一个模型）。
     const shouldRetry = opts.shouldRetry || function (err) { return !err || err.retryable !== false; };
     let attempt = 0;
     let lastErr = null;
     while (attempt <= retryCount) {
+      if (signal && signal.aborted) throw cancelledError();
+      if (deadlineAt != null && Date.now() >= deadlineAt) {
+        throw new GlmApiError('timeout', 'GLM 请求超时（回退链预算已用尽）', { retryable: true });
+      }
       try {
         return await fn(attempt);
       } catch (err) {
         lastErr = err;
+        if (signal && signal.aborted) throw cancelledError();
+        if (err && err.code === 'cancelled') throw err;
         const retryable = shouldRetry(err);
         if (!retryable || attempt === retryCount) break;
+        if (deadlineAt != null && Date.now() >= deadlineAt) break;
         if (typeof opts.onRetry === 'function') opts.onRetry(err, attempt + 1);
         await sleepFn(baseDelay * Math.pow(2, attempt));
+        if (signal && signal.aborted) throw cancelledError();
         attempt += 1;
       }
     }
@@ -373,6 +459,12 @@
     const chainRetryCount = input.chainRetryCount != null ? input.chainRetryCount : (C.MODEL_CHAIN_RETRY_COUNT != null ? C.MODEL_CHAIN_RETRY_COUNT : 2);
     const chainBaseDelayMs = input.chainBaseDelayMs != null ? input.chainBaseDelayMs : (C.MODEL_CHAIN_BASE_MS != null ? C.MODEL_CHAIN_BASE_MS : 1000);
     const sleepFn = input.sleepFn || (U.sleep ? U.sleep : function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); });
+    const externalSignal = input.signal || null;
+    if (externalSignal && externalSignal.aborted) throw cancelledError();
+    const chainController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const chainSignal = chainController ? chainController.signal : null;
+    const unlinkExternal = linkAbort(externalSignal, chainController);
+    const chainDeadlineAt = Date.now() + chainTimeoutMs;
 
     const triedModels = [];
     let lastErr = null;
@@ -414,45 +506,65 @@
         minimalPrompt: useMinimal,
         model: model
       });
-      return withRetries(async function () {
-        return withHardTimeout((async function () {
-          const res = await fetchWithTimeout(endpoint, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: 'Bearer ' + apiKey
-            },
-            body: JSON.stringify(requestBody)
-          }, timeoutMs, input.fetchImpl);
-          if (!res.ok) {
-            let text = '';
-            try { text = await res.text(); } catch (e) { text = ''; }
-            throw classifyHttpError(res.status, text);
-          }
-          let json = null;
-          try { json = await res.json(); } catch (e) {
-            throw new GlmApiError('invalid_response', '智谱 API 返回格式异常', { retryable: true });
-          }
-          const translation = parseTranslationResponse(json);
-          if (!translation) throw new GlmApiError('invalid_response', '模型返回空译文', { retryable: true });
-          return translation;
-        })(), timeoutMs, 'GLM 翻译请求');
-      }, {
-        // 隔离重试严格只发 1 次请求；内容安全 400 与模型限流 429 都不在同模型等待重试。
-        retryCount: useMinimal ? 0 : input.retryCount,
-        baseDelayMs: input.baseDelayMs,
-        sleepFn: sleepFn,
-        shouldRetry: function (err) {
-          if (isContentSafetyError(err)) return false;
-          return (!err || err.retryable !== false) && !isModelBusyError(err);
-        },
-        onRetry: input.onRetry
-      });
+      const attemptController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const unlinkExternalAttempt = linkAbort(externalSignal, attemptController);
+      const unlinkChainAttempt = linkAbort(chainSignal, attemptController);
+      const attemptSignal = attemptController ? attemptController.signal : externalSignal;
+      try {
+        return await withRetries(async function () {
+          return withHardTimeout((async function () {
+            const res = await fetchWithTimeout(endpoint, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: 'Bearer ' + apiKey
+              },
+              body: JSON.stringify(requestBody)
+            }, timeoutMs, input.fetchImpl, attemptSignal);
+            if (!res.ok) {
+              let text = '';
+              try { text = await res.text(); } catch (e) { text = ''; }
+              throw classifyHttpError(res.status, text);
+            }
+            let json = null;
+            try { json = await res.json(); } catch (e) {
+              throw new GlmApiError('invalid_response', '智谱 API 返回格式异常', { retryable: true });
+            }
+            const translation = parseTranslationResponse(json);
+            if (!translation) throw new GlmApiError('invalid_response', '模型返回空译文', { retryable: true });
+            return translation;
+          })(), timeoutMs, 'GLM 翻译请求', attemptController, externalSignal);
+        }, {
+          // 隔离重试严格只发 1 次请求；内容安全 400、模型限流 429、5xx/超时都不在同模型等待：
+          // 前两者立即换模型或隔离重试，5xx/超时直接换下一个免费模型以保住首音延迟预算。
+          retryCount: useMinimal ? 0 : input.retryCount,
+          baseDelayMs: input.baseDelayMs,
+          sleepFn: sleepFn,
+          signal: externalSignal,
+          deadlineAt: chainDeadlineAt,
+          shouldRetry: function (err) {
+            if (!err) return true;
+            if (err.code === 'cancelled') return false;
+            if (isContentSafetyError(err)) return false;
+            if (isModelBusyError(err)) return false;
+            if (err.code === 'server' || err.code === 'timeout') return false;
+            return err.retryable !== false;
+          },
+          onRetry: input.onRetry
+        });
+      } finally {
+        unlinkExternalAttempt();
+        unlinkChainAttempt();
+      }
     }
 
     async function runChain(minimalPrompt) {
       for (let pass = 0; pass <= chainRetryCount; pass++) {
         for (let i = 0; i < chain.length; i++) {
+          if (externalSignal && externalSignal.aborted) throw cancelledError();
+          if (Date.now() >= chainDeadlineAt) {
+            throw new GlmApiError('timeout', 'GLM 翻译回退链超时（预算已用尽），请检查网络/代理后重试', { retryable: true });
+          }
           const model = chain[i];
           if (triedModels.indexOf(model) < 0) triedModels.push(model);
           try {
@@ -461,15 +573,24 @@
             return result;
           } catch (err) {
             lastErr = err;
+            if (err && err.code === 'cancelled') throw err;
             if (isContentSafetyError(err)) throw err;            // 内容安全 400：不换模型/不整链重试
             if (isModelBusyError(err)) continue;                 // 429 模型限流 → 立即换下一个免费模型
             if (err && err.modelUnavailable) continue;           // 模型不存在/不可用 → 换下一个免费模型
-            if (!err || err.retryable !== false) continue;       // 5xx/超时/网络（同模型重试已用尽）→ 换模型
+            if (!err || err.retryable !== false) continue;       // 5xx/超时/网络 → 换模型
             throw err;                                           // 401/403/额度不足/其他参数错误：换模型无意义，直接报错
           }
         }
         // 一整轮全部失败：短暂等待后再整链重试（首轮模型间切换零等待不受影响）
-        if (pass < chainRetryCount) await sleepFn(chainBaseDelayMs * Math.pow(2, pass));
+        if (pass < chainRetryCount) {
+          if (externalSignal && externalSignal.aborted) throw cancelledError();
+          const remaining = chainDeadlineAt - Date.now();
+          if (remaining <= 0) {
+            throw new GlmApiError('timeout', 'GLM 翻译回退链超时（预算已用尽），请检查网络/代理后重试', { retryable: true });
+          }
+          await sleepFn(Math.min(chainBaseDelayMs * Math.pow(2, pass), remaining));
+          if (externalSignal && externalSignal.aborted) throw cancelledError();
+        }
       }
       throw modelChainFailureError(lastErr, triedModels);
     }
@@ -498,9 +619,20 @@
       }
     }
 
-    // 整链预算上限：避免病态网络下无限拉长（健康路径只有 1 次请求，仍满足首句 ≤2s）
-    const result = await withHardTimeout(translateWithContentSafetyIsolation(), chainTimeoutMs, 'GLM 翻译回退链');
-    return result;
+    // 整链预算上限：避免病态网络下无限拉长（健康路径只有 1 次请求，仍满足首句 ≤2s）。
+    // 超时/取消时中止内部 AbortController，真正断开正在进行的网络请求。
+    try {
+      const result = await withHardTimeout(
+        translateWithContentSafetyIsolation(),
+        chainTimeoutMs,
+        'GLM 翻译回退链',
+        chainController,
+        externalSignal
+      );
+      return result;
+    } finally {
+      unlinkExternal();
+    }
   }
 
   function base64ToUint8Array(base64) {
@@ -549,45 +681,77 @@
     if (input.prompt) form.append('prompt', String(input.prompt).slice(0, 8000));
 
     const timeoutMs = input.timeoutMs || C.TRANSLATE_TIMEOUT_MS || 15000;
+    const externalSignal = input.signal || null;
+    if (externalSignal && externalSignal.aborted) throw cancelledError();
     return withRetries(async function () {
-      return withHardTimeout((async function () {
-        const res = await fetchWithTimeout(endpoint, {
-          method: 'POST',
-          headers: {
-            Authorization: 'Bearer ' + apiKey
-          },
-          body: form
-        }, timeoutMs, input.fetchImpl);
-        if (!res.ok) {
-          let text = '';
-          try { text = await res.text(); } catch (e) { text = ''; }
-          throw classifyHttpError(res.status, text);
-        }
-        let json = null;
-        try { json = await res.json(); } catch (e) {
-          throw new GlmApiError('invalid_response', 'ASR 返回格式异常', { retryable: true });
-        }
-        const text = U.normalizeWhitespace ? U.normalizeWhitespace(json && json.text || '') : String(json && json.text || '').trim();
-        if (!text) throw new GlmApiError('empty_transcript', 'ASR 返回空文本', { retryable: true });
-        return text;
-      })(), timeoutMs, 'GLM ASR 请求');
+      const attemptController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const unlink = linkAbort(externalSignal, attemptController);
+      const attemptSignal = attemptController ? attemptController.signal : externalSignal;
+      try {
+        return await withHardTimeout((async function () {
+          const res = await fetchWithTimeout(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer ' + apiKey
+            },
+            body: form
+          }, timeoutMs, input.fetchImpl, attemptSignal);
+          if (!res.ok) {
+            let text = '';
+            try { text = await res.text(); } catch (e) { text = ''; }
+            throw classifyHttpError(res.status, text);
+          }
+          let json = null;
+          try { json = await res.json(); } catch (e) {
+            throw new GlmApiError('invalid_response', 'ASR 返回格式异常', { retryable: true });
+          }
+          const text = U.normalizeWhitespace ? U.normalizeWhitespace(json && json.text || '') : String(json && json.text || '').trim();
+          if (!text) throw new GlmApiError('empty_transcript', 'ASR 返回空文本', { retryable: true });
+          return text;
+        })(), timeoutMs, 'GLM ASR 请求', attemptController, externalSignal);
+      } finally {
+        unlink();
+      }
     }, {
       retryCount: input.retryCount,
       baseDelayMs: input.baseDelayMs,
       sleepFn: input.sleepFn,
-      onRetry: input.onRetry
+      onRetry: input.onRetry,
+      signal: externalSignal,
+      shouldRetry: function (err) {
+        if (err && err.code === 'cancelled') return false;
+        return !err || err.retryable !== false;
+      }
     });
   }
 
-  function buildCacheKey(videoId, sourceText) {
+  const CACHE_KEY_VERSION = 'v2';
+
+  function buildCacheKey(videoId, sourceText, options) {
+    const opts = options || {};
     const normalized = U.normalizeWhitespace ? U.normalizeWhitespace(sourceText) : String(sourceText || '').trim();
     const h = U.hashString ? U.hashString(normalized) : String(normalized.length);
-    return String(videoId || 'unknown') + '::' + h;
+    const version = opts.version || CACHE_KEY_VERSION;
+    const model = opts.model || C.TRANSLATION_MODEL || 'glm-4.7-flash';
+    const chain = Array.isArray(opts.models) ? opts.models.join(',') : '';
+    const kind = opts.kind || 'translate';
+    // 缓存键包含版本/模型链/请求类型/上下文摘要，避免模型或提示词变更后读到旧译文。
+    const promptSig = U.hashString ? U.hashString(JSON.stringify({
+      kind: kind,
+      model: model,
+      chain: chain,
+      title: opts.title || '',
+      description: opts.description || '',
+      minimal: !!opts.minimalPrompt
+    })) : '';
+    return [version, String(videoId || 'unknown'), kind, h, promptSig].join('::');
   }
 
   const api = {
     GlmApiError: GlmApiError,
     authError: authError,
+    cancelledError: cancelledError,
+    CACHE_KEY_VERSION: CACHE_KEY_VERSION,
     translateSystemPrompt: translateSystemPrompt,
     translateMinimalSystemPrompt: translateMinimalSystemPrompt,
     trimContext: trimContext,

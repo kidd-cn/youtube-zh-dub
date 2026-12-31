@@ -69,7 +69,12 @@
         resyncLagSec: opts.resyncLagSec != null ? opts.resyncLagSec : C.RESYNC_LAG_SEC,
         lateStartMaxSec: opts.lateStartMaxSec != null ? opts.lateStartMaxSec : C.LATE_START_MAX_SEC,
         speakLeadSec: opts.speakLeadSec != null ? opts.speakLeadSec : C.SPEAK_LEAD_SEC,
-        prefetchAhead: opts.prefetchAhead != null ? opts.prefetchAhead : C.PREFETCH_AHEAD
+        prefetchAhead: opts.prefetchAhead != null ? opts.prefetchAhead : C.PREFETCH_AHEAD,
+        // overrun 模式允许的额外滞后硬上限：PRD 要求滞后 ≤2s 且不累积，旧实现 3×resyncLagSec
+        // 默认达 7.5s，明显违背目标；默认收敛到 3s（可显式配置覆盖）。
+        overrunMaxLagSec: opts.overrunMaxLagSec != null
+          ? Number(opts.overrunMaxLagSec)
+          : Math.min((opts.resyncLagSec != null ? Number(opts.resyncLagSec) : C.RESYNC_LAG_SEC) * 3, 3)
       };
       const cb = opts.callbacks || {};
       this.callbacks = {
@@ -332,8 +337,8 @@
           if (inLaterWindow || (this.overrunTts && curIdx === -1)) {
             if (this.overrunTts) {
               // overrun 模式：本地音频自然播完（句子完整），结束后由 late-start 规则
-              // 跳过已错过的时间窗；漂移超过 3×resyncLagSec 才强制重同步。
-              keep = t <= cur.end + this.opts.resyncLagSec * 3;
+              // 跳过已错过的时间窗；漂移超过 overrunMaxLagSec 才强制重同步。
+              keep = t <= cur.end + this.opts.overrunMaxLagSec;
               if (!keep) this._cancel('resync-lag-overrun');
             } else {
               this._cancel('drop-stale');

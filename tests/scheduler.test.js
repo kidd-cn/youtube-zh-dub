@@ -496,8 +496,11 @@ test('overrun mode lets local audio finish when video moves into the next window
   s.setTime(4.0);
   assert.equal(s.speaking, true);
   assert.equal(s.cancelledUtterances, 0);
-  // 漂移超过 3×resyncLagSec（默认 2.5 → 7.5；t > 3 + 7.5 = 10.5）才强制重同步
-  s.setTime(11.0);
+  // 默认 overrun 硬上限收敛到 3s（PRD 滞后目标）：t > 3 + 3 = 6 才强制重同步
+  s.setTime(5.5);
+  assert.equal(s.speaking, true);
+  assert.equal(events.filter((e) => e.type === 'stop').length, 0);
+  s.setTime(6.2);
   assert.deepEqual(events.filter((e) => e.type === 'stop'), [{ type: 'stop', reason: 'resync-lag-overrun' }]);
   assert.equal(s.speaking, false);
 });
@@ -505,7 +508,7 @@ test('overrun mode lets local audio finish when video moves into the next window
 test('overrun mode skips missed sentences after audio ends and resumes at the current one', () => {
   const { scheduler: s, events } = harness([
     [0, 3], [3.2, 6], [6.5, 9], [9.5, 12]
-  ]);
+  ], { overrunMaxLagSec: 8 });
   s.setOverrunTts(true);
   s.setTime(0);
   s.setActive(true);

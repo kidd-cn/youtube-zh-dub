@@ -10,6 +10,8 @@
     STORAGE_KEY: 'ytzh_settings',
     CACHE_DB_NAME: 'ytzh-cache',
     CACHE_STORE: 'translations',
+    CACHE_MAX_ENTRIES: 500,
+    CACHE_TTL_MS: 30 * 24 * 60 * 60 * 1000,
 
     API_BASE: 'https://open.bigmodel.cn/api/paas/v4',
     TRANSLATION_ENDPOINT: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
@@ -64,22 +66,20 @@
       // 本地语音克隆引擎（v1 仅 macOS AS）
       localEndpoint: 'http://127.0.0.1:8377',
       localRefAudio: '',
+      localRefId: '',
       localRefText: '',
       localVoiceName: 'my-voice'
     },
 
-    // Azure Speech REST TTS. Subscription keys are supplied by the user and only stored locally.
-    //  - WSS 主端点 speech.platform.bing.com 可用（任意 Origin、无需 Cookie）；兼容端点
-    //    api.msedgeservices.com 当前 403，仅作主端点失败后的备用尝试。
-    //  - Sec-MS-GEC 使用 v2 算法（Sec-MS-GEC-Version = "2-<chromium 版本>"）；v1 已被拒绝。
-    //  - 音色列表端点共 309 个音色，其中中文 14 个（含粤语/台湾/东北话/陕西话）。
-    // TrustedClientToken 为 Edge 浏览器“大声朗读”公开的公共令牌，非机密（见 README）。
+    // Azure Speech REST TTS（BYOK：用户自备订阅 Key 与区域，仅存本机）。
+    //  - 合成端点：https://<region>.tts.speech.microsoft.com/cognitiveservices/v1 (SSML -> MP3)
+    //  - 音色列表：https://<region>.tts.speech.microsoft.com/cognitiveservices/voices/list
+    //  - 云 Provider 共用 3 秒首音频超时；旧 Edge WSS 实现已移除（见 docs/TECH-NOTES.md）。
     AZURE_TTS: {
       OUTPUT_FORMAT: 'audio-24khz-48kbitrate-mono-mp3',
       FIRST_AUDIO_TIMEOUT_MS: 3000,
       REQUEST_TIMEOUT_MS: 10000,
       VOICES_FETCH_TIMEOUT_MS: 6000,
-      PREFETCH_MAX_ENTRIES: 1,
       PREVIEW_TEXT: '你好，这是一段中文配音试听。',
       VOICES_STORAGE_KEY: 'ytzh_azure_voices_cache'
     },
@@ -115,7 +115,6 @@
       SILENCE_MS: 600,
       SILENCE_RMS: 0.008,
       MIN_SPEECH_RMS: 0.004,
-      MAX_LATENCY_SEC: 20,
       MAX_QUEUED_CHUNKS: 3,
       MAX_WAV_BYTES: 25 * 1024 * 1024,
       MAX_WAV_SECONDS: 30
@@ -135,8 +134,12 @@
     MESSAGE: {
       // content <-> background
       TRANSLATE: 'TRANSLATE',
+      TRANSLATE_CANCEL: 'TRANSLATE_CANCEL',
+      GET_PUBLIC_SETTINGS: 'GET_PUBLIC_SETTINGS',
+      SAVE_ENABLED_PREFERENCE: 'SAVE_ENABLED_PREFERENCE',
       CLEAR_CACHE: 'CLEAR_CACHE',
       CACHE_STATS: 'CACHE_STATS',
+      GET_DIAGNOSTICS: 'GET_DIAGNOSTICS',
       TEST_API_KEY: 'TEST_API_KEY',
       PING_BACKGROUND: 'PING_BACKGROUND',
       TTS_SPEAK: 'TTS_SPEAK',
@@ -188,6 +191,7 @@
       OFFSCREEN_ASR_SET_ACTIVE: 'OFFSCREEN_ASR_SET_ACTIVE',
       OFFSCREEN_ASR_CHUNK: 'OFFSCREEN_ASR_CHUNK',
       OFFSCREEN_CAPTURE_STATE: 'OFFSCREEN_CAPTURE_STATE',
+      OFFSCREEN_GET_DIAGNOSTICS: 'OFFSCREEN_GET_DIAGNOSTICS',
       // popup <-> content (tabs.sendMessage)
       GET_STATE: 'GET_STATE',
       STATE_UPDATE: 'STATE_UPDATE',

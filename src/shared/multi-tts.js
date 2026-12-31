@@ -261,15 +261,33 @@
     return err;
   }
 
-  function createDeadline(ms, label, providerId) {
+  function createDeadline(ms, label, providerId, externalSignal) {
     let timer = null;
     let timedOut = false;
+    let cancelled = false;
     const timeoutMs = Math.max(1, Number(ms) || DEFAULT_FIRST_AUDIO_TIMEOUT_MS);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     let rejectTimeout;
+    let onExternalAbort = null;
     const timeoutPromise = new Promise(function (_, reject) {
       rejectTimeout = reject;
+      function cancel() {
+        if (timedOut || cancelled) return;
+        cancelled = true;
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (controller) { try { controller.abort(); } catch (e) {} }
+        reject(ttsError('cancelled', (label || '语音服务') + ' 请求已取消', { provider: providerId || label }));
+      }
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          cancel();
+          return;
+        }
+        onExternalAbort = cancel;
+        try { externalSignal.addEventListener('abort', onExternalAbort, { once: true }); } catch (e) {}
+      }
       timer = setTimeout(function () {
+        if (timedOut || cancelled) return;
         timedOut = true;
         if (controller) { try { controller.abort(); } catch (e) {} }
         reject(ttsError('timeout', (label || '语音服务') + ' 请求超时（>' + Math.round(timeoutMs / 1000) + ' 秒）', { provider: providerId || label }));
@@ -278,10 +296,17 @@
     return {
       signal: controller ? controller.signal : undefined,
       timedOut: function () { return timedOut; },
+      cancelled: function () { return cancelled || !!(externalSignal && externalSignal.aborted); },
       run: function (task) {
         return Promise.race([Promise.resolve().then(task), timeoutPromise]);
       },
-      clear: function () { if (timer) { clearTimeout(timer); timer = null; } }
+      clear: function () {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (externalSignal && onExternalAbort) {
+          try { externalSignal.removeEventListener('abort', onExternalAbort); } catch (e) {}
+          onExternalAbort = null;
+        }
+      }
     };
   }
 
@@ -297,7 +322,10 @@
   }
 
   function wrapFetchError(err, providerId, label, deadline) {
-    if (err && (err.code === 'timeout' || err.code === 'busy' || err.code === 'http' || err.code === 'protocol' || err.code === 'config' || err.code === 'unknown_provider')) return err;
+    if (err && (err.code === 'timeout' || err.code === 'busy' || err.code === 'http' || err.code === 'protocol' || err.code === 'config' || err.code === 'unknown_provider' || err.code === 'cancelled')) return err;
+    if (deadline && deadline.cancelled && deadline.cancelled()) {
+      return ttsError('cancelled', label + ' 请求已取消', { provider: providerId });
+    }
     if (deadline && deadline.timedOut()) {
       return ttsError('timeout', label + ' 请求超时（>' + Math.round((C.AZURE_TTS && C.AZURE_TTS.FIRST_AUDIO_TIMEOUT_MS || DEFAULT_FIRST_AUDIO_TIMEOUT_MS) / 1000) + ' 秒）', { provider: providerId });
     }
@@ -536,19 +564,17 @@
     return responseBlob(r, 'Azure TTS', 'audio/mpeg');
   }
 
-  // 本地语音克隆引擎：回环 HTTP 服务，参考音频（base64）+ 参考文本驱动克隆音色。
-  // 无鉴权头（本机服务），模型无语速参数，rate 不进请求体。
+  // 本地语音克隆引擎：回环 HTTP 服务，参考音频（base64 或 /ref 返回的 hash 引用）
+  // + 参考文本驱动克隆音色。无鉴权头（本机服务），模型无语速参数，rate 不进请求体。
   async function synthesizeLocal(settings, payload, deadline, fetchFn) {
     const s = normalizeTtsSettings(settings);
     const validation = validateProviderCredentials('local', s);
     if (!validation.ok) throw ttsError('config', validation.message, { provider: 'local' });
-    const url = (trimString(s.localEndpoint) || defaultLocalEndpoint()) + '/tts';
-    const body = {
-      text: String(payload.text || ''),
-      language: 'zh',
-      ref_audio_b64: s.localRefAudio,
-      ref_text: s.localRefText
-    };
+    const endpoint = trimString(s.localEndpoint) || defaultLocalEndpoint();
+    const url = endpoint + '/tts';
+    const body = s.localRefId
+      ? { text: String(payload.text || ''), language: 'zh', ref_id: s.localRefId, ref_text: s.localRefText }
+      : { text: String(payload.text || ''), language: 'zh', ref_audio_b64: s.localRefAudio, ref_text: s.localRefText };
     const r = await fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -575,7 +601,7 @@
     const p = payload || {};
     const timeoutMs = Number(o.timeoutMs) > 0 ? Number(o.timeoutMs) : DEFAULT_FIRST_AUDIO_TIMEOUT_MS;
     const label = LABELS[provider] || provider;
-    const deadline = createDeadline(timeoutMs, label, provider);
+    const deadline = createDeadline(timeoutMs, label, provider, o.signal || null);
     try {
       return await deadline.run(function () {
         if (provider === 'minimax') return synthesizeMiniMax(settings, p, deadline, fetchFn);
@@ -768,6 +794,17 @@
       this._localSynthPerCharMs = [];
       this._watchdog = null;
       this._naturalStarted = false;
+      this._activeController = null;
+      this._previewController = null;
+    }
+
+    _newController() {
+      return typeof AbortController !== 'undefined' ? new AbortController() : null;
+    }
+
+    _abortController(ctrl) {
+      if (!ctrl) return;
+      try { ctrl.abort(); } catch (e) {}
     }
 
     getState() {
@@ -830,7 +867,9 @@
     }
 
     _clearPrefetch() {
+      const pref = this.prefetched;
       this.prefetched = null;
+      if (pref && !pref.consumed) this._abortController(pref.controller);
     }
 
     _cleanupAudio() {
@@ -849,6 +888,10 @@
     _abortActive() {
       this._attempt += 1;
       this._clearWatchdog();
+      this._abortController(this._activeController);
+      this._activeController = null;
+      this._abortController(this._previewController);
+      this._previewController = null;
       this._cleanupAudio();
       try { this.browser.cancel(); } catch (e) {}
       this.activeId = null;
@@ -953,8 +996,10 @@
       if (!pref) return null;
       const voice = this._voiceForProvider(provider);
       if (pref.provider !== provider || pref.text !== data.text || pref.rate !== data.rate || pref.voice !== voice) {
+        if (!pref.consumed) this._abortController(pref.controller);
         return null;
       }
+      pref.consumed = true;
       return pref;
     }
 
@@ -967,12 +1012,20 @@
       const startedAt = Date.now();
       const timeoutMs = provider === 'local' ? this.localTimeoutMs(data.text) : this.firstAudioTimeoutMs;
       let settled = false;
+      const pref = this._takePrefetched(provider, data);
+      const controller = (pref && pref.controller) ? pref.controller : this._newController();
+      this._activeController = controller;
+      const signal = controller ? controller.signal : undefined;
       // timeoutClass：看门狗/post-synth 超时、synth 抛出的 timeout/busy 错误。
       // local 的超时不粘性（下一句重试 local）；云端 provider 与其余错误维持粘性降级。
       // streakWorthy=false（busy）：非粘性但不计入熔断——忙不是坏。
       const fail = (reason, timeoutClass, streakWorthy) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
         settled = true;
+        if (this._activeController === controller) {
+          this._abortController(controller);
+          this._activeController = null;
+        }
         const nonSticky = timeoutClass === true && providerId === 'local';
         if (nonSticky && streakWorthy !== false) {
           // 连续超时熔断：连续 LOCAL_TIMEOUT_STREAK_LIMIT 次真超时后置粘性降级，
@@ -992,7 +1045,6 @@
         fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true, true);
       }, timeoutMs);
 
-      const pref = this._takePrefetched(provider, data);
       let synth;
       if (pref) {
         synth = Promise.resolve(pref.promise).then(function (blob) {
@@ -1005,11 +1057,12 @@
           text: data.text,
           rate: data.rate,
           voiceName: this._voiceForProvider(provider)
-        }, { fetchFn: this.fetchFn, timeoutMs: remaining });
+        }, { fetchFn: this.fetchFn, timeoutMs: remaining, signal: signal });
       }
 
       Promise.resolve(synth).then((blob) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id || this.activeProvider !== provider) return;
+        if (this._activeController === controller) this._activeController = null;
         if (provider === 'local') this._recordLocalSynthSample(data.text, Date.now() - startedAt);
         if (!blob) { fail('合成失败'); return; }
         if (Date.now() - startedAt > timeoutMs) { fail('首音频超过 ' + Math.round(timeoutMs / 1000) + ' 秒', true, true); return; }
@@ -1057,6 +1110,7 @@
         audio.onended = () => {
           if (this._attempt !== attempt || this.activeId !== p.id || this.currentAudio !== audio) return;
           this._clearWatchdog();
+          if (this._activeController === controller) this._activeController = null;
           this._cleanupAudio();
           this.activeId = null;
           this.activeProvider = null;
@@ -1087,10 +1141,15 @@
       }).catch((err) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
         const code = err && err.code;
-        if (provider === 'local' && code === 'timeout') {
-          // 真超时的样本按当前预算封顶记录：预算随之逐步自放宽，而不是永远停在旧值
-          this._recordLocalSynthSample(data.text, timeoutMs);
+        if (code === 'cancelled') {
+          settled = true;
+          if (this._activeController === controller) this._activeController = null;
+          return;
         }
+        // 真超时「不」记录为合成耗时样本：超时说明等了 budget 还没拿到音频，
+        // 把 budget 当作真实耗时学习会让预算逐句自我放大（1.5×+1500 的正反馈回路），
+        // 最终用户每句都要白等数十秒才回退浏览器。持续慢/挂由连续超时熔断器兜底，
+        // 自适应预算只从真实成功的合成耗时学习（overrun 模式的放宽意图不变）。
         fail(this._reasonFromError(err), code === 'timeout' || code === 'busy', code !== 'busy');
       });
     }
@@ -1101,6 +1160,8 @@
       const p = this.pendingPayload;
       this._attempt += 1;
       this._clearWatchdog();
+      this._abortController(this._activeController);
+      this._activeController = null;
       this._cleanupAudio();
       if (sticky !== false) {
         this.degraded = true;
@@ -1158,11 +1219,14 @@
       if (!text) return null;
       const rate = Number(p.rate) || 1;
       const voice = this._voiceForProvider(provider);
+      const controller = this._newController();
       const record = {
         provider: provider,
         text: text,
         rate: rate,
         voice: voice,
+        controller: controller,
+        consumed: false,
         error: '',
         errorCode: ''
       };
@@ -1170,7 +1234,11 @@
         text: text,
         rate: rate,
         voiceName: voice
-      }, { fetchFn: this.fetchFn, timeoutMs: provider === 'local' ? this.localTimeoutMs(text) : this.firstAudioTimeoutMs }).catch((err) => {
+      }, {
+        fetchFn: this.fetchFn,
+        timeoutMs: provider === 'local' ? this.localTimeoutMs(text) : this.firstAudioTimeoutMs,
+        signal: controller ? controller.signal : undefined
+      }).catch((err) => {
         // 保留原始错误码：消费端据此分类（如 network→粘性、timeout→local 非粘性），不能一律按 timeout 处理。
         record.errorCode = (err && err.code) || '';
         record.error = this._reasonFromError(err);
@@ -1227,6 +1295,10 @@
       const attempt = ++this._attempt;
       this._clearWatchdog();
       this._clearPrefetch();
+      this._abortController(this._activeController);
+      this._activeController = null;
+      this._abortController(this._previewController);
+      this._previewController = null;
       this._cleanupAudio();
       try { this.browser.cancel(); } catch (e) {}
       this.activeId = null;
@@ -1258,13 +1330,20 @@
         return { ok: true, previewId: previewId, provider: provider };
       }
       let blob;
+      const previewController = this._newController();
+      this._previewController = previewController;
       try {
         blob = await synthesizeNaturalTts(provider, this.settings, {
           text: text,
           rate: rate,
           voiceName: voice
-        }, { fetchFn: this.fetchFn, timeoutMs: provider === 'local' ? this.localTimeoutMs(text) : this.firstAudioTimeoutMs });
+        }, {
+          fetchFn: this.fetchFn,
+          timeoutMs: provider === 'local' ? this.localTimeoutMs(text) : this.firstAudioTimeoutMs,
+          signal: previewController ? previewController.signal : undefined
+        });
       } catch (err) {
+        if (this._previewController === previewController) this._previewController = null;
         if (this._attempt === attempt) {
           this.activeId = null;
           this.activeProvider = null;
@@ -1275,6 +1354,7 @@
         const code = (err && err.code) || 'synthesis';
         return { ok: false, error: { code: code, message: message } };
       }
+      if (this._previewController === previewController) this._previewController = null;
       if (this._attempt !== attempt) {
         return { ok: false, error: { code: 'cancelled', message: '试听已取消' } };
       }

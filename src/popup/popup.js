@@ -893,7 +893,24 @@
           showNote(note, '文字稿过长（上限 ' + LOCAL_REF_TEXT_MAX_CHARS + ' 字）', true);
           return;
         }
-        settings = await saveSettings({ localRefAudio: base64, localRefText: refText });
+        // 上传参考音频到本地服务换取内容 hash 引用（ref_id），避免每句 /tts 重传 base64；
+        // 旧版服务没有 /ref 时回退保存内联 base64（兼容旧服务）。
+        let localRefId = '';
+        try {
+          const endpoint = String(($('input-local-endpoint') && $('input-local-endpoint').value.trim()) || settings.localEndpoint || '').replace(/\/+$/, '');
+          if (endpoint && typeof fetch === 'function') {
+            const refRes = await fetch(endpoint + '/ref', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ref_audio_b64: base64 })
+            });
+            if (refRes && refRes.ok) {
+              const refJson = await refRes.json();
+              if (refJson && typeof refJson.ref_id === 'string') localRefId = refJson.ref_id;
+            }
+          }
+        } catch (refErr) { void refErr; }
+        settings = await saveSettings({ localRefAudio: base64, localRefId: localRefId, localRefText: refText });
         renderProviderConfigStatus();
         showNote(note, '已保存（' + audio.duration.toFixed(1) + ' 秒）', false);
         pollLocalHealth();
@@ -904,7 +921,7 @@
     });
 
     $('btn-local-clear').addEventListener('click', async function () {
-      settings = await saveSettings({ localRefAudio: '', localRefText: '' });
+      settings = await saveSettings({ localRefAudio: '', localRefId: '', localRefText: '' });
       const refInput = $('input-local-ref');
       if (refInput) refInput.value = '';
       renderSettings();
@@ -1021,6 +1038,35 @@
         $('cache-note').textContent = '已清空 ' + (resp.cleared || 0) + ' 条翻译缓存';
       } else {
         $('cache-note').textContent = '清空缓存失败：' + ((resp && resp.error && resp.error.message) || '未知错误');
+      }
+    });
+
+    // 导出诊断快照（P2-1）：聚合 SW + offscreen 的有界指标环，下载为 JSON 文件。
+    $('btn-export-diagnostics').addEventListener('click', async function () {
+      const btn = $('btn-export-diagnostics');
+      const note = $('diagnostics-note');
+      btn.disabled = true;
+      try {
+        const resp = await sendBackground({ type: M.GET_DIAGNOSTICS });
+        if (!resp || !resp.ok || !resp.diagnostics) {
+          note.textContent = '导出诊断失败：' + ((resp && resp.error && resp.error.message) || '未知错误');
+          return;
+        }
+        const json = JSON.stringify(resp.diagnostics, null, 2);
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'ytzh-diagnostics-' + stamp + '.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+        note.textContent = '已导出 ' + json.length + ' 字节诊断 JSON（不含密钥与文本内容）';
+      } catch (e) {
+        note.textContent = '导出诊断失败：' + ((e && e.message) || '未知错误');
+      } finally {
+        btn.disabled = false;
       }
     });
 
