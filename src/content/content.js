@@ -47,6 +47,11 @@
     };
   }
   let settings = normalizePublicSettings({});
+  // 公开设置是否已从 SW 成功拉取过。MV3 扩展重载后 SW 冷启动有竞态：boot 的首条
+  // GET_PUBLIC_SETTINGS 可能失败，若无重试，本会话将一直揣着空设置（popup 显示
+  // 「当前页面尚未读取到」）。tickLoop 里的兜底重试每 3s 补拉一次，成功即停。
+  let settingsLoaded = false;
+  let settingsRetryAt = 0;
 
   function createInitialState() {
     return {
@@ -631,6 +636,7 @@
       const next = await fetchPublicSettings();
       if (!next) return false;
       settings = next;
+      settingsLoaded = true;
       if (scheduler) scheduler.setBaseRate(settings.baseRate);
       return true;
     } catch (e) {
@@ -1660,6 +1666,14 @@
     handleUrlNavigation();
     ensureVideoElement();
     ensureControlButton();
+    // 设置拉取失败的兜底重试：SW 冷启动竞态下 boot 首拉可能落空，这里每 3s 补拉直到成功。
+    if (!settingsLoaded) {
+      const now = Date.now();
+      if (now - settingsRetryAt > 3000) {
+        settingsRetryAt = now;
+        refreshSettings();
+      }
+    }
     const ad = isAdShowing();
     if (ad !== adActive) setAdActive(ad);
     if (videoEl && state.videoId && scheduler) {
@@ -1685,6 +1699,7 @@
     if (!next) return;
     const prev = Object.assign({}, settings);
     settings = next;
+    settingsLoaded = true;
     handleSettingsApplied(prev);
     broadcastState();
   }
@@ -1778,8 +1793,11 @@
   async function boot() {
     try {
       const next = await fetchPublicSettings();
-      if (next) settings = next;
-    } catch (e) { /* keep defaults until SW answers */ }
+      if (next) {
+        settings = next;
+        settingsLoaded = true;
+      }
+    } catch (e) { /* keep defaults; tickLoop retries until SW answers */ }
     scheduler = new Y.DubScheduler({
       baseRate: settings.baseRate,
       callbacks: {
