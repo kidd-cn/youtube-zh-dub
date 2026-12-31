@@ -5,6 +5,7 @@
 importScripts(
   '/src/shared/constants.js',
   '/src/shared/util.js',
+  '/src/shared/settings.js',
   '/src/shared/metrics.js',
   '/src/shared/cache-utils.js',
   '/src/shared/api.js'
