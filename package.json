@@ -1,6 +1,6 @@
 {
   "name": "youtube-english-to-chinese-dub",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "YouTube English speech to Chinese dubbing Chrome extension (Manifest V3, BYOK MiniMax / Doubao / Zhipu GLM-TTS / Azure Speech natural TTS, pure frontend)",
   "scripts": {

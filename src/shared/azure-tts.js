@@ -1,4 +1,10 @@
-/* Azure Speech REST provider. Audio and prefetch remain memory-only. */
+/* Azure Speech REST provider. Audio and prefetch remain memory-only.
+ *
+ * @deprecated 运行时主链路已不加载本文件：当前 Azure 走 multi-tts.js 内的
+ * synthesizeAzureTts（REST SSML → MP3），由 offscreen 的 TTSManager 调度。
+ * 本文件仅保留给 scripts/verify-azure-tts.js 手动验收脚本与 tests/azure-tts.test.js，
+ * 新功能不要在此扩展；确认无人使用后可整体移除（连带其测试/脚本）。
+ */
 (function (root) {
   'use strict';
   const C = root.YTZH || (typeof require === 'function' ? require('./constants.js') : {});

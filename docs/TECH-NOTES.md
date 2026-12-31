@@ -33,7 +33,7 @@
 
 - 内容脚本（同源 `youtube.com`）调用上述 IOS InnerTube `player` 获取元数据 + 字幕轨道，按 **英文人工字幕（`kind !== 'asr'`）优先，其次英文自动字幕（`kind === 'asr'`）** 选择。
 - 拉取字幕优先用 IOS 返回的 `baseUrl`（默认 XML），失败再追加 `&fmt=json3`；仍失败或解析为空则视为“无英文字幕”，按 PRD 走 ASR 备用 / 提示不支持。
-- 保留页面 `ytInitialPlayerResponse` 元数据作为兜底；若未来 YouTube 再变，只需替换 `fetchVideoData()`。
+- 保留页面 `ytInitialPlayerResponse` 元数据作为兜底；若未来 YouTube 再变，只需替换 `fetchVideoData()`。（已实现：`src/shared/youtube-adapter.js` 提供页面内嵌 JSON 解析兜底 + 一次重试，网络失败与"确实无英文字幕"分开报错）
 - 复现脚本：`node scripts/verify-youtube-captions.js [videoId]`（不带参数验证上述样本）。
 
 ## 2. `speechSynthesis`（macOS Chrome、后台标签、中断/暂停）
@@ -94,6 +94,9 @@
 - 所有请求仅直连 `https://open.bigmodel.cn`；API Key 只放 `chrome.storage.local`，后台 service worker 读取，不注入页面 DOM。
 
 ## 6. Edge TTS（M2 默认音源）
+
+> **⚠️ 历史记录（2026-12-30 更新）：Edge TTS / WSS / MSE 流式播放架构已从运行时移除，本节仅保留当年的平台实测结论作参考。**
+> 当前实现（v0.4.x）：BYOK 云 TTS（MiniMax / 豆包 / 智谱 GLM-TTS / Azure Speech REST，见 `src/shared/multi-tts.js` 的 `synthesizeAzureTts` 等）+ 本地 Qwen3-TTS 语音克隆引擎（`local-service/`）+ 浏览器 `speechSynthesis` 兜底，均由 offscreen 的 `TTSManager` 按 tab 调度，降级规则沿用 PRD §8（首音频 >3s 粘性回退浏览器内置）。`src/shared/edge-tts.js` 与 `DualTTSProvider` 已删除；`src/shared/azure-tts.js` 已废弃标注（仅供 verify 脚本）。下文 6.2 描述的 MSE 流式播放、Edge 预合成 LRU、Edge 音色列表等均**不再存在**，请勿据此验收。
 
 ### 6.1 实测结论（2026-12-26，本机真实网络）
 
