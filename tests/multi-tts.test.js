@@ -1078,3 +1078,76 @@ test('local synthesis falls back to inline ref_audio_b64 when no ref_id is store
   assert.equal(calls.length, 1);
   assert.equal(calls[0], 'http://127.0.0.1:8398/tts');
 });
+
+// ---------------------------------------------------------------------------
+// ref_id 过期自动恢复：服务重启清 LRU 后第一句透明重传
+// ---------------------------------------------------------------------------
+
+test('local expired ref_id re-uploads via /ref and retries transparently', async () => {
+  const settings = Object.assign({}, LOCAL_SETTINGS, {
+    localEndpoint: 'http://127.0.0.1:8399',
+    localRefId: 'stale'.padEnd(64, '0'),
+    localRefAudio: Buffer.from('RIFF-refdata').toString('base64')
+  });
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith('/tts') && calls.length === 1) {
+      return { ok: false, status: 400, text: async () => JSON.stringify({ ok: false, error: '参考音频引用不存在或已过期，请重新上传' }) };
+    }
+    if (url.endsWith('/ref')) {
+      return jsonResponse({ ok: true, ref_id: 'f'.repeat(64) });
+    }
+    return blobResponse(new Blob([Buffer.from('RIFF-ok')], { type: 'audio/wav' }));
+  };
+  const blob = await MT.synthesizeNaturalTts('local', settings, { text: '第一句', rate: 1 }, { fetchFn });
+  assert.equal(blob.type, 'audio/wav');
+  assert.equal(calls.length, 3, '应经历 /tts(过期) → /ref → /tts(新 ref_id)');
+  assert.equal(calls[0].url, 'http://127.0.0.1:8399/tts');
+  assert.equal(calls[1].url, 'http://127.0.0.1:8399/ref');
+  assert.equal(calls[1].body.ref_audio_b64, settings.localRefAudio);
+  assert.equal(calls[2].url, 'http://127.0.0.1:8399/tts');
+  assert.equal(calls[2].body.ref_id, 'f'.repeat(64));
+});
+
+test('local expired ref_id falls back to inline base64 when /ref is unavailable', async () => {
+  const settings = Object.assign({}, LOCAL_SETTINGS, {
+    localEndpoint: 'http://127.0.0.1:8399',
+    localRefId: 'stale'.padEnd(64, '0'),
+    localRefAudio: Buffer.from('RIFF-refdata').toString('base64')
+  });
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith('/ref')) {
+      return { ok: false, status: 500, text: async () => 'boom' };
+    }
+    if (calls.length === 1) {
+      return { ok: false, status: 400, text: async () => JSON.stringify({ ok: false, error: '参考音频引用不存在或已过期，请重新上传' }) };
+    }
+    return blobResponse(new Blob([Buffer.from('RIFF-ok')], { type: 'audio/wav' }));
+  };
+  const blob = await MT.synthesizeNaturalTts('local', settings, { text: '第一句', rate: 1 }, { fetchFn });
+  assert.equal(blob.type, 'audio/wav');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].body.ref_id, undefined, '内联回退不带 ref_id');
+  assert.equal(calls[2].body.ref_audio_b64, settings.localRefAudio);
+});
+
+test('other 400 errors do not trigger ref_id recovery', async () => {
+  const settings = Object.assign({}, LOCAL_SETTINGS, {
+    localEndpoint: 'http://127.0.0.1:8399',
+    localRefId: 'a'.repeat(64),
+    localRefAudio: Buffer.from('RIFF-refdata').toString('base64')
+  });
+  let calls = 0;
+  const fetchFn = async () => {
+    calls++;
+    return { ok: false, status: 400, text: async () => JSON.stringify({ ok: false, error: 'text 超过 1000 字上限' }) };
+  };
+  await assert.rejects(
+    () => MT.synthesizeNaturalTts('local', settings, { text: 'x' }, { fetchFn }),
+    (err) => err.code === 'http' && /text 超过/.test(err.message)
+  );
+  assert.equal(calls, 1, '非过期类 400 不应触发重传');
+});

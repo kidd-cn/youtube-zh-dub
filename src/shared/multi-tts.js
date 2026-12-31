@@ -572,25 +572,52 @@
     if (!validation.ok) throw ttsError('config', validation.message, { provider: 'local' });
     const endpoint = trimString(s.localEndpoint) || defaultLocalEndpoint();
     const url = endpoint + '/tts';
-    const body = s.localRefId
-      ? { text: String(payload.text || ''), language: 'zh', ref_id: s.localRefId, ref_text: s.localRefText }
-      : { text: String(payload.text || ''), language: 'zh', ref_audio_b64: s.localRefAudio, ref_text: s.localRefText };
-    const r = await fetchFn(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: deadline.signal
-    });
-    if (r && r.status === 503) {
-      // 服务端有界排队已满：忙时快速拒绝。busy 类：非粘性（本句回浏览器、下一句重试），
-      // 但不计入连续超时熔断——忙不是坏，本地引擎忙时有机会就出声。
-      throw ttsError('busy', '本地引擎忙，本句跳过', { provider: 'local', status: 503 });
+    const text = String(payload.text || '');
+    const inlineBody = { text: text, language: 'zh', ref_audio_b64: s.localRefAudio, ref_text: s.localRefText };
+    let body = s.localRefId
+      ? { text: text, language: 'zh', ref_id: s.localRefId, ref_text: s.localRefText }
+      : inlineBody;
+    // ref_id 引用服务端内存 LRU（重启即清空）。首次 400「不存在或已过期」时用存储的
+    // base64 重传 /ref 换新引用并重试一次；/ref 不可用（旧服务）则退回内联 base64。
+    for (let attempt = 1; ; attempt++) {
+      const r = await fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: deadline.signal
+      });
+      if (r && r.status === 503) {
+        // 服务端有界排队已满：忙时快速拒绝。busy 类：非粘性（本句回浏览器、下一句重试），
+        // 但不计入连续超时熔断——忙不是坏，本地引擎忙时有机会就出声。
+        throw ttsError('busy', '本地引擎忙，本句跳过', { provider: 'local', status: 503 });
+      }
+      const detail = !r || !r.ok ? await readErrorBody(r) : '';
+      const isExpiredRef = r && r.status === 400 && attempt === 1 && !!body.ref_id && !!s.localRefAudio &&
+        /不存在或已过期/.test(detail);
+      if (isExpiredRef) {
+        const up = await fetchFn(endpoint + '/ref', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ref_audio_b64: s.localRefAudio }),
+          signal: deadline.signal
+        });
+        let newId = '';
+        if (up && up.ok) {
+          try {
+            const j = await up.json();
+            newId = j && typeof j.ref_id === 'string' ? j.ref_id : '';
+          } catch (e) { /* 响应异常：退回内联 base64 */ }
+        }
+        body = newId
+          ? { text: text, language: 'zh', ref_id: newId, ref_text: s.localRefText }
+          : inlineBody;
+        continue;
+      }
+      if (!r || !r.ok) {
+        throw ttsError('http', '本地引擎 HTTP ' + ((r && r.status) || '错误') + (detail ? '：' + detail : ''), { provider: 'local', status: (r && r.status) || 0, detail: detail });
+      }
+      return responseBlob(r, '本地引擎', 'audio/wav');
     }
-    if (!r || !r.ok) {
-      const detail = await readErrorBody(r);
-      throw ttsError('http', '本地引擎 HTTP ' + ((r && r.status) || '错误') + (detail ? '：' + detail : ''), { provider: 'local', status: (r && r.status) || 0, detail: detail });
-    }
-    return responseBlob(r, '本地引擎', 'audio/wav');
   }
 
   async function synthesizeNaturalTts(provider, settings, payload, options) {
