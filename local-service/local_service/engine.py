@@ -96,11 +96,17 @@ class QwenEngine:
         if language == "zh":  # 其余 language 原样透传给模型
             language = "Chinese"
 
+        # 长文本重复循环兜底（探针实测：200 字文本偶发 16 倍时长循环、挂死 8 分钟）。
+        # 正常节奏 ~2.4 token/字（0.2s/字 @12Hz），上限给 4 倍余量；循环撞顶即截断，
+        # 溢出由扩展端槽位补偿/overrun 消化。
+        max_new_tokens = max(600, int(len(text) * 10))
+
         wavs, out_sr = self._model.generate_voice_clone(
             text=text,
             language=language,
             ref_audio=(ref, TARGET_SR),
             ref_text=ref_text,
+            max_new_tokens=max_new_tokens,
         )
 
         buf = BytesIO()

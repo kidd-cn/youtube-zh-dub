@@ -585,3 +585,68 @@ test('late-branch landing also counts the jump-over intermediates it leapt over'
   // pick 落在 unit2（late=3.3>2 跳过 unit2 本身），unit1 是被越过的中间句：合计 2
   assert.equal(s.skippedCount, 2, 'late 落点不应漏计被越过的 unit1');
 });
+
+// ---------------------------------------------------------------------------
+// 博客模式分块合并：mergeUnitsForBlog
+// ---------------------------------------------------------------------------
+
+const bu = (index, start, end, chars) => ({
+  index, start, end,
+  text: 'a'.repeat(chars || 20),
+  translation: '', status: 'ready', source: null
+});
+
+test('mergeUnitsForBlog passes sparse units through as-is (退化=逐句)', () => {
+  const units = [bu(0, 0, 3), bu(1, 10, 13), bu(2, 20, 23)];
+  const out = S.mergeUnitsForBlog(units);
+  assert.equal(out.length, 3);
+  assert.deepEqual(out.map((u) => [u.index, u.start, u.end]), [[0, 0, 3], [1, 10, 13], [2, 20, 23]]);
+  assert.deepEqual(units.map((u) => u.status), ['ready', 'ready', 'ready'], '输入不可变');
+  assert.equal(units[0].index, 0);
+});
+
+test('mergeUnitsForBlog merges dense units into one new block', () => {
+  const units = [bu(0, 0, 3, 8), bu(1, 3.1, 6, 8), bu(2, 6.1, 9, 8), bu(3, 9.1, 12, 8)];
+  const out = S.mergeUnitsForBlog(units);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].index, 0);
+  assert.equal(out[0].start, 0);
+  assert.equal(out[0].end, 12);
+  assert.equal(out[0].text, 'aaaaaaaa aaaaaaaa aaaaaaaa aaaaaaaa');
+  assert.equal(out[0].status, 'new');
+  assert.equal(out[0].translation, '');
+});
+
+test('mergeUnitsForBlog splits when total duration exceeds maxSec', () => {
+  const units = Array.from({ length: 10 }, (_, i) => bu(i, i * 3, i * 3 + 3, 20));
+  const out = S.mergeUnitsForBlog(units, { maxSec: 25, gapSec: 1.5, maxChars: 600, firstMaxChars: 600 });
+  assert.ok(out.length >= 2, `应断成多块，实际 ${out.length}`);
+  assert.equal(out[0].start, 0);
+  assert.equal(out[out.length - 1].end, 30);
+  for (let i = 1; i < out.length; i++) {
+    assert.equal(out[i].start, out[i - 1].end, '块间时间覆盖连续无缺口');
+  }
+  for (const blk of out) assert.ok(blk.end - blk.start <= 25, `块跨度 ${blk.end - blk.start} 超上限`);
+});
+
+test('mergeUnitsForBlog splits when block chars exceed maxChars', () => {
+  const units = Array.from({ length: 5 }, (_, i) => bu(i, i * 3, i * 3 + 3, 20));
+  const out = S.mergeUnitsForBlog(units, { maxSec: 999, gapSec: 1.5, maxChars: 50, firstMaxChars: 600 });
+  assert.equal(out.length, 3, '20字×2=41 可并，第 3 句超 50 断块：2/2/1');
+  assert.deepEqual(out.map((b) => b.text.length), [41, 41, 20]);
+  for (const blk of out) assert.ok(blk.text.length <= 50);
+});
+
+test('mergeUnitsForBlog applies firstMaxChars to the first chunk only', () => {
+  const units = Array.from({ length: 5 }, (_, i) => bu(i, i * 3, i * 3 + 3, 40));
+  const out = S.mergeUnitsForBlog(units, { maxSec: 999, gapSec: 1.5, maxChars: 600, firstMaxChars: 90 });
+  assert.ok(out[0].text.length <= 90, `首块 ${out[0].text.length} 超过 firstMaxChars 90`);
+  assert.ok(out.length >= 2);
+});
+
+test('mergeUnitsForBlog does not mutate the input array', () => {
+  const units = [bu(0, 0, 3, 8), bu(1, 3.1, 6, 8), bu(2, 6.1, 9, 8)];
+  const before = JSON.stringify(units);
+  S.mergeUnitsForBlog(units, { firstMaxChars: 90 });
+  assert.equal(JSON.stringify(units), before);
+});

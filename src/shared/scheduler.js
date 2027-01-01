@@ -408,11 +408,67 @@
     }
   }
 
+  function mergeUnitsForBlog(units, opts) {
+    // 博客模式分块：相邻 unit（间隔 < gapSec）合并成块，整块翻译+合成+连续播放。
+    // 首个输出块受 firstMaxChars 约束（小首块快速出声），其余块 maxChars；时长超 maxSec 断块。
+    // 纯函数：不改输入；输出块 index=首unit.index，status 重置 'new'（合并文本需重新翻译）。
+    const o = opts || {};
+    const num = function (v, dflt) {
+      if (v == null) return dflt;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : dflt;
+    };
+    const gapSec = num(o.gapSec, 1.5);
+    const maxSec = num(o.maxSec, 25);
+    const maxChars = num(o.maxChars, 600);
+    const firstMaxChars = num(o.firstMaxChars, maxChars);
+    const list = Array.isArray(units) ? units : [];
+    const out = [];
+    let cur = null;
+    const flush = function () {
+      out.push({
+        index: cur.firstIndex,
+        start: cur.start,
+        end: cur.end,
+        text: cur.text,
+        translation: '',
+        status: 'new',
+        source: null
+      });
+      cur = null;
+    };
+    for (let i = 0; i < list.length; i++) {
+      const u = list[i];
+      if (!u) continue;
+      const start = Number(u.start) || 0;
+      const end = Number(u.end) || start;
+      const text = String(u.text || '');
+      if (cur == null) {
+        cur = { firstIndex: Number(u.index) || 0, start: start, end: end, text: text };
+        continue;
+      }
+      const gap = start - cur.end;
+      const cap = out.length === 0 ? Math.min(firstMaxChars, maxChars) : maxChars;
+      const joined = cur.text.length + 1 + text.length;
+      const span = end - cur.start;
+      if (gap < gapSec && joined <= cap && span <= maxSec) {
+        cur.end = end;
+        cur.text = cur.text + ' ' + text;
+      } else {
+        flush();
+        cur = { firstIndex: Number(u.index) || 0, start: start, end: end, text: text };
+      }
+    }
+    if (cur != null) flush();
+    return out;
+  }
+
   const api = {
     DubScheduler: DubScheduler,
     findUnitIndexAtTime: findUnitIndexAtTime,
     findPickIndex: findPickIndex,
-    computeEffectiveRate: computeEffectiveRate
+    computeEffectiveRate: computeEffectiveRate,
+    mergeUnitsForBlog: mergeUnitsForBlog
   };
 
   root.YTZH = Object.assign(root.YTZH || {}, api);
