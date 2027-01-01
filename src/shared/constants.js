@@ -107,6 +107,7 @@
     CONTEXT_DESC_CHARS: 600,
     MAX_OUTPUT_TOKENS: 384,
     MAX_OUTPUT_TOKENS_BLOG: 768, // 博客模式整段翻译上限（300-400 中文字译文）
+    OVERRUN_MAX_LAG_SEC: 15, // overrun 模式（本地引擎）允许的漂移硬上限：句子完整 > 逐句同步
     MAX_ERROR_LOG: 30,
 
     // ASR fallback

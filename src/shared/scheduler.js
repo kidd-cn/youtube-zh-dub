@@ -70,11 +70,11 @@
         lateStartMaxSec: opts.lateStartMaxSec != null ? opts.lateStartMaxSec : C.LATE_START_MAX_SEC,
         speakLeadSec: opts.speakLeadSec != null ? opts.speakLeadSec : C.SPEAK_LEAD_SEC,
         prefetchAhead: opts.prefetchAhead != null ? opts.prefetchAhead : C.PREFETCH_AHEAD,
-        // overrun 模式允许的额外滞后硬上限：PRD 要求滞后 ≤2s 且不累积，旧实现 3×resyncLagSec
-        // 默认达 7.5s，明显违背目标；默认收敛到 3s（可显式配置覆盖）。
+        // overrun 模式允许的额外滞后硬上限：博客模式松同步下克隆声比原声慢是常态，
+        // 3s 会频繁中途砍句（用户实测反馈）；默认 15s 保证整句播完，错过的窗由 late-start 跳过。
         overrunMaxLagSec: opts.overrunMaxLagSec != null
           ? Number(opts.overrunMaxLagSec)
-          : Math.min((opts.resyncLagSec != null ? Number(opts.resyncLagSec) : C.RESYNC_LAG_SEC) * 3, 3)
+          : (C.OVERRUN_MAX_LAG_SEC != null ? C.OVERRUN_MAX_LAG_SEC : 15)
       };
       const cb = opts.callbacks || {};
       this.callbacks = {

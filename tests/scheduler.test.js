@@ -496,11 +496,13 @@ test('overrun mode lets local audio finish when video moves into the next window
   s.setTime(4.0);
   assert.equal(s.speaking, true);
   assert.equal(s.cancelledUtterances, 0);
-  // 默认 overrun 硬上限收敛到 3s（PRD 滞后目标）：t > 3 + 3 = 6 才强制重同步
+  // 默认 overrun 硬上限 15s（句子完整 > 逐句同步）：t > 3 + 15 = 18 才强制重同步
   s.setTime(5.5);
   assert.equal(s.speaking, true);
   assert.equal(events.filter((e) => e.type === 'stop').length, 0);
-  s.setTime(6.2);
+  s.setTime(17.5);
+  assert.equal(s.speaking, true, '漂移 14.5s 仍在 15s 预算内');
+  s.setTime(18.5);
   assert.deepEqual(events.filter((e) => e.type === 'stop'), [{ type: 'stop', reason: 'resync-lag-overrun' }]);
   assert.equal(s.speaking, false);
 });
@@ -649,4 +651,19 @@ test('mergeUnitsForBlog does not mutate the input array', () => {
   const before = JSON.stringify(units);
   S.mergeUnitsForBlog(units, { firstMaxChars: 90 });
   assert.equal(JSON.stringify(units), before);
+});
+
+test('default overrun budget tolerates blog-style drift up to 15s before resync', () => {
+  // 博客模式松同步：克隆声比原声慢是常态，块音频超出窗口 3-10s 不应被砍
+  const { scheduler: s, events } = harness([[0, 3], [3.2, 6], [6.5, 9], [9.5, 12]]);
+  s.setOverrunTts(true);
+  s.setTime(0);
+  s.setActive(true);
+  s.markUnit(0, 'ready', '一');
+  s.setTime(9); // unit0.end + 6s 漂移：旧默认 3s 会砍，新默认 15s 应保留
+  assert.equal(s.speaking, true, '漂移 6s 不应触发重同步');
+  assert.equal(s.cancelledUtterances, 0);
+  // 漂移超过 15s（t > 3+15=18）仍强制重同步，防止无限跑飞
+  s.setTime(18.5);
+  assert.deepEqual(events.filter((e) => e.type === 'stop'), [{ type: 'stop', reason: 'resync-lag-overrun' }]);
 });
