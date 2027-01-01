@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const HTML = fs.readFileSync(path.join(__dirname, '../src/popup/popup.html'), 'utf8');
 const CSS = fs.readFileSync(path.join(__dirname, '../src/popup/popup.css'), 'utf8');
+const JS = fs.readFileSync(path.join(__dirname, '../src/popup/popup.js'), 'utf8');
 
 function hasId(html, id) { return new RegExp('id="' + id + '"').test(html); }
 
@@ -70,4 +71,16 @@ test('样式文件包含视图与折叠规则，旧 radio 样式已删', () => {
     assert.ok(CSS.indexOf(s) >= 0, 'CSS 缺少 ' + s);
   });
   assert.ok(CSS.indexOf('.provider-row') < 0);
+});
+
+test('popup.js 接了两视图与音源下拉，旧 radio 逻辑已移除', () => {
+  assert.ok(JS.indexOf("$('btn-open-settings')") >= 0);
+  assert.ok(JS.indexOf("$('btn-close-settings')") >= 0);
+  assert.ok(JS.indexOf("$('select-provider')") >= 0);
+  assert.ok(JS.indexOf("input[name=\"tts-provider\"]") < 0);
+  assert.ok(JS.indexOf("provider-' + p") < 0, '旧 radio 回填循环已删');
+});
+
+test('错误计数为 0 时摘要显示暂无', () => {
+  assert.match(JS, /errors\.length \? String\(errors\.length\) : '暂无'/);
 });

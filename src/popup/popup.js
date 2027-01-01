@@ -244,6 +244,42 @@
     void ok;
   }
 
+  const PROVIDER_DETAILS = {
+    minimax: 'minimax-field',
+    doubao: 'doubao-field',
+    zhipu: 'zhipu-field',
+    azure: 'azure-field',
+    local: 'local-field',
+    browser: 'browser-voice-field'
+  };
+
+  // 音源配置块显隐：选中具体音源时只展开该块；自动模式 6 块全部显示为折叠摘要，
+  // 不改 open（保留用户手动展开的块，渲染重跑不强制收起）。
+  function syncProviderDetails(provider) {
+    const target = PROVIDER_DETAILS[provider];
+    Object.keys(PROVIDER_DETAILS).forEach(function (key) {
+      const el = $(PROVIDER_DETAILS[key]);
+      if (!el) return;
+      if (target) {
+        el.hidden = key !== provider;
+        if (key === provider) el.open = true;
+      } else {
+        el.hidden = false;
+      }
+    });
+  }
+
+  // 视图切换只在内存：每次打开 popup 默认控制视图（HTML 初始 hidden 状态）。
+  function showView(view) {
+    const settingsView = view === 'settings';
+    const c = $('view-control');
+    const s = $('view-settings');
+    if (c) c.hidden = settingsView;
+    if (s) s.hidden = !settingsView;
+    const app = document.querySelector('.app');
+    if (app) app.scrollTop = 0;
+  }
+
   function renderSettings() {
     $('input-apikey').value = settings.apiKey || '';
     $('toggle-asr').checked = settings.asrFallbackEnabled !== false;
@@ -251,10 +287,9 @@
     $('range-rate').value = String(rate);
     $('rate-value').textContent = rate.toFixed(2) + 'x';
     const provider = settings.ttsProvider || 'auto';
-    ['auto', 'minimax', 'doubao', 'zhipu', 'azure', 'local', 'browser'].forEach(function (p) {
-      const el = $('provider-' + p);
-      if (el) el.checked = provider === p;
-    });
+    const sel = $('select-provider');
+    if (sel) sel.value = provider;
+    syncProviderDetails(provider);
     $('input-azure-key').value = settings.azureSpeechKey || '';
     $('input-azure-region').value = settings.azureRegion || '';
     $('input-minimax-key').value = settings.minimaxApiKey || '';
@@ -366,7 +401,7 @@
 
   function renderErrors(errors) {
     const list = $('errors-list');
-    $('errors-count').textContent = String(errors.length);
+    $('errors-count').textContent = errors.length ? String(errors.length) : '暂无';
     list.textContent = '';
     if (!errors.length) {
       const empty = document.createElement('div');
@@ -945,27 +980,30 @@
       showNote($('local-ref-note'), '已清除参考音频与文字稿', false);
     });
 
-    const providerRadios = document.querySelectorAll('input[name="tts-provider"]');
-    providerRadios.forEach(function (radio) {
-      radio.addEventListener('change', async function (e) {
-        if (!e.target.checked) return;
-        const provider = e.target.value;
-        settings = await saveSettings({ ttsProvider: provider });
-        renderSettings();
-        let note = '已切换到 ' + providerLabel(provider);
-        let isWarn = false;
-        if (NATURAL_PROVIDERS.indexOf(provider) >= 0) {
-          const v = Y.validateProviderCredentials ? Y.validateProviderCredentials(provider, settings) : { ok: true };
-          if (!v.ok) {
-            note += '（凭据未完整：' + (v.message || '请填写') + '；将回退浏览器内置）';
-            isWarn = true;
-          }
+    $('btn-open-settings').addEventListener('click', function () {
+      showView('settings');
+    });
+    $('btn-close-settings').addEventListener('click', function () {
+      showView('control');
+    });
+
+    $('select-provider').addEventListener('change', async function (e) {
+      const provider = e.target.value;
+      settings = await saveSettings({ ttsProvider: provider });
+      renderSettings();
+      let note = '已切换到 ' + providerLabel(provider);
+      let isWarn = false;
+      if (NATURAL_PROVIDERS.indexOf(provider) >= 0) {
+        const v = Y.validateProviderCredentials ? Y.validateProviderCredentials(provider, settings) : { ok: true };
+        if (!v.ok) {
+          note += '（凭据未完整：' + (v.message || '请填写') + '；将回退浏览器内置）';
+          isWarn = true;
         }
-        showNote($('provider-note'), note, isWarn);
-        setTimeout(function () { showNote($('provider-note'), '', false); }, 3000);
-        await sendTab({ type: M.SETTINGS_CHANGED });
-        await pollProviderState();
-      });
+      }
+      showNote($('provider-note'), note, isWarn);
+      setTimeout(function () { showNote($('provider-note'), '', false); }, 3000);
+      await sendTab({ type: M.SETTINGS_CHANGED });
+      await pollProviderState();
     });
 
     NATURAL_PROVIDERS.forEach(function (provider) {
