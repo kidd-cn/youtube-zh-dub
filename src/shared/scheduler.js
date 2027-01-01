@@ -378,16 +378,17 @@
       }
       if (unit.status !== 'ready' || !unit.translation) return;
 
+      // overrun 接续跳过的中间句（pick 越过 lastFinishedIndex 直达当前窗）计入掉句统计；
+      // 提前于 late 判定：late 落点（late 分支 return）同样不漏计被越过的中间句。
+      if (this.lastFinishedIndex >= 0 && unit.index > this.lastFinishedIndex + 1) {
+        this.skippedCount += unit.index - this.lastFinishedIndex - 1;
+      }
       const late = t - unit.start;
       if (late > this.opts.lateStartMaxSec) {
         // Too late to start without exceeding the lag budget: skip to avoid accumulating delay.
         this.skippedCount += 1;
         this.lastFinishedIndex = unit.index;
         return;
-      }
-      // overrun 接续跳过的中间句（pick 越过 lastFinishedIndex 直达当前窗）计入掉句统计
-      if (this.lastFinishedIndex >= 0 && unit.index > this.lastFinishedIndex + 1) {
-        this.skippedCount += unit.index - this.lastFinishedIndex - 1;
       }
 
       const rate = computeEffectiveRate({

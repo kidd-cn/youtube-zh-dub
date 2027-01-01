@@ -770,7 +770,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 
   if (type === M.TTS_PROVIDER_STATE) {
     return respondAsync(sendResponse, async function () {
-      const res = await sendToOffscreen({ type: M.OFFSCREEN_GET_PROVIDER_STATE });
+      const res = await sendToOffscreen({ type: M.OFFSCREEN_GET_PROVIDER_STATE, tabId: message.tabId });
       return Object.assign({ ok: true }, res || { ok: false });
     }, function (err) {
       return { ok: false, error: serializeError(err) };

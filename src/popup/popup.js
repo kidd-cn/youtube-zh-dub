@@ -622,7 +622,7 @@
   }
 
   async function pollProviderState() {
-    const resp = await sendBackground({ type: M.TTS_PROVIDER_STATE });
+    const resp = await sendBackground({ type: M.TTS_PROVIDER_STATE, tabId: tabId });
     if (resp) renderProviderState(resp);
   }
 

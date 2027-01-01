@@ -571,3 +571,17 @@ test('non-overrun drop-stale and resync-lag do not count into overrun/skip count
   assert.equal(b.scheduler.skippedCount, 0);
   assert.equal(b.scheduler.overrunResyncCount, 0);
 });
+
+test('late-branch landing also counts the jump-over intermediates it leapt over', () => {
+  const { scheduler: s } = harness([
+    [0, 3], [3.2, 6], [6.2, 13]
+  ], { overrunMaxLagSec: 8 });
+  s.setOverrunTts(true);
+  s.setTime(0);
+  s.setActive(true);
+  s.markUnit(0, 'ready', '一');
+  s.setTime(9.5); // overrun 期间音频仍在播（9.5 ≤ 6.2+8=14.2）
+  s.ttsEnded(0, true);
+  // pick 落在 unit2（late=3.3>2 跳过 unit2 本身），unit1 是被越过的中间句：合计 2
+  assert.equal(s.skippedCount, 2, 'late 落点不应漏计被越过的 unit1');
+});

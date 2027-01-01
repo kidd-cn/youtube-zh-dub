@@ -133,7 +133,15 @@
     }
   }
 
-  function activeStateSnapshot() {
+  function activeStateSnapshot(preferredTabId) {
+    // 请求带 tabId 时优先返回该标签页自己的 manager 状态（计数与音源不跨标签页串味）；
+    // 该标签页没有 manager 或未带 tabId 时沿用原回退逻辑。
+    if (preferredTabId != null) {
+      const own = [...ttsManagers.values()].find(function (entry) {
+        return String(entry.tabId) === String(preferredTabId);
+      });
+      if (own) return own.manager.getState();
+    }
     let fallback = null;
     let active = null;
     ttsManagers.forEach(function (entry) {
@@ -553,7 +561,8 @@
 
     if (type === M.OFFSCREEN_GET_PROVIDER_STATE) {
       bootSettingsPromise.then(function () {
-        sendResponse(Object.assign({ ok: true }, activeStateSnapshot()));
+        // tabId 优先命中该标签页自己的 manager：掉句计数与音源状态不跨标签页串味。
+        sendResponse(Object.assign({ ok: true }, activeStateSnapshot(msg.tabId)));
       });
       return true;
     }

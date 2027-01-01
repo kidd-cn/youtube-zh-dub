@@ -1179,3 +1179,12 @@ test('busy shed count resets when the preferred provider changes', async () => {
   manager.setSettings({ ttsProvider: 'azure', azureSpeechKey: 'az-key', azureRegion: 'eastasia' });
   assert.equal(manager.busyShedCount, 0);
 });
+
+test('busy shed count is serialized through getState for the popup', async () => {
+  const { manager } = makeManager(async () => (
+    { ok: false, status: 503, text: async () => 'busy' }
+  ), { settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' })) });
+  manager.speak({ id: 'g1', text: '一', rate: 1, voiceName: '' });
+  await flush();
+  assert.equal(manager.getState().busyShedCount, 1, 'popup 读的是 getState，计数必须序列化');
+});

@@ -851,6 +851,7 @@
         voiceName: preferred !== 'browser' ? voiceFor(preferred, this.settings) : (this.settings.voiceName || ''),
         azureVoiceName: this.settings.azureVoiceName,
         ttsProvider: this.settings.ttsProvider || 'auto',
+        busyShedCount: this.busyShedCount,
         configured: configuredProviders(this.settings)
       };
     }
