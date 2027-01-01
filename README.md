@@ -40,9 +40,10 @@ M3 新增可选的本地声音克隆引擎：在本机运行 `local-service/`（
    cd local-service && ./run.sh
    ```
 
-3. 首次启动会从 Hugging Face 下载约 4.2GB 模型权重，缓存在 `local-service/.models/`（已 gitignore，之后离线可用）。
-4. 服务默认监听 `127.0.0.1:8377`，提供 `GET /health` 与 `POST /tts`（返回 `audio/wav`）。popup 的本地引擎区域会显示健康状态；服务地址可在 popup 修改，但仅允许 `127.0.0.1` / `localhost`。
-5. 服务端测试：`cd local-service && .venv/bin/python -m pytest tests/ -q`。
+3. 首次启动会从 Hugging Face 下载模型权重（1.7B 约 4.2GB），缓存在 `local-service/.models/`（已 gitignore，之后离线可用）。
+4. **双档模型**：默认 1.7B（音质优先，语速自然，推荐）。机器繁忙或字幕特别密集时若出现补位/跳句，可切流畅档：`./run.sh --model Qwen/Qwen3-TTS-12Hz-0.6B-Base`（0.6B，约 2.6GB，语速快追得上字幕，音色略逊）。两档切换需重启服务，参考音频无需重新上传。
+5. 服务默认监听 `127.0.0.1:8377`，提供 `GET /health` 与 `POST /tts`（返回 `audio/wav`）。popup 的本地引擎区域会显示健康状态；服务地址可在 popup 修改，但仅允许 `127.0.0.1` / `localhost`。播放中 popup 会显示掉句统计行（「跳过 X · 浏览器补位 Y · 重同步 Z」，换视频清零）——跳过/补位偏多说明当前模型跟不上该视频的语速，建议切换档位。
+6. 服务端测试：`cd local-service && .venv/bin/python -m pytest tests/ -q`。
 
 ### 配置参考音频
 

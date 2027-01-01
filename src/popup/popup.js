@@ -298,6 +298,7 @@
   function renderState(s) {
     if (!s) return;
     lastState = s;
+    renderDropStats(lastProviderState);
     $('video-title').textContent = s.title || (s.videoId ? '（未获取到标题）' : '请打开 youtube.com 普通视频页');
 
     let label = '未开启';
@@ -545,6 +546,21 @@
     }
   }
 
+  // 掉句统计行：跳过/重同步来自内容脚本状态（lastState），补位来自 TTS 管理器（state）。
+  // 三项全 0 或数据未就绪时隐藏，避免噪音。
+  function renderDropStats(state) {
+    const el = $('drop-stats');
+    if (!el) return;
+    const skipped = (lastState && lastState.skippedCount) || 0;
+    const resync = (lastState && lastState.overrunResyncCount) || 0;
+    const shed = (state && state.busyShedCount) || 0;
+    const total = skipped + resync + shed;
+    el.hidden = total === 0;
+    if (total > 0) {
+      el.textContent = '本视频：跳过 ' + skipped + ' · 浏览器补位 ' + shed + ' · 重同步 ' + resync;
+    }
+  }
+
   function renderProviderState(state) {
     const statusEl = $('provider-status');
     const inlineEl = $('provider-inline');
@@ -555,6 +571,7 @@
       return;
     }
     lastProviderState = state;
+    renderDropStats(state);
     const preferred = state.preferred || 'browser';
     const current = state.currentProvider || null;
     const selection = state.selection || state.ttsProvider || 'auto';
