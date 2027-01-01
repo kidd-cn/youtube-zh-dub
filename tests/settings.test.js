@@ -183,3 +183,12 @@ test('getSettings/saveSettings/onSettingsChanged work against chrome.storage.loc
     delete globalThis.chrome;
   }
 });
+
+test('blogMode sanitizes and surfaces in public settings', () => {
+  const on = S.sanitizeSettings({ blogMode: true });
+  assert.equal(on.blogMode, true);
+  const off = S.sanitizeSettings({});
+  assert.equal(off.blogMode, false, '默认应为关');
+  const pub = S.toPublicSettings({ blogMode: true, apiKey: 'k' });
+  assert.equal(pub.blogMode, true);
+});

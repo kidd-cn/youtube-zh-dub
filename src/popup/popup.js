@@ -283,6 +283,8 @@
   function renderSettings() {
     $('input-apikey').value = settings.apiKey || '';
     $('toggle-asr').checked = settings.asrFallbackEnabled !== false;
+    const blogToggle = $('toggle-blog');
+    if (blogToggle) blogToggle.checked = settings.blogMode === true;
     const rate = Number(settings.baseRate) || 1;
     $('range-rate').value = String(rate);
     $('rate-value').textContent = rate.toFixed(2) + 'x';
@@ -1082,6 +1084,12 @@
       settings = await saveSettings({ asrFallbackEnabled: !!e.target.checked });
       await sendTab({ type: M.SETTINGS_CHANGED });
       pollState();
+    });
+
+    $('toggle-blog').addEventListener('change', async function (e) {
+      settings = await saveSettings({ blogMode: !!e.target.checked });
+      await sendTab({ type: M.SETTINGS_CHANGED });
+      pollProviderState();
     });
 
     $('btn-clear-cache').addEventListener('click', async function () {

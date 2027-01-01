@@ -513,12 +513,14 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       const translateStartedAt = Date.now();
       try {
         const contextInput = translationContextPolicy.forRequest(videoId, message);
+        contextInput.blogMode = message.blogMode === true;
         const models = modelChainForVideo(videoId);
         const cacheKey = U.buildCacheKey(videoId, message.text || '', {
           models: models,
           title: contextInput.title,
           description: contextInput.description,
-          minimalPrompt: contextInput.minimalPrompt
+          minimalPrompt: contextInput.minimalPrompt,
+          blogMode: contextInput.blogMode
         });
         try {
           const cached = await cacheGetValid(cacheKey, message.text || '');
@@ -542,6 +544,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
           title: contextInput.title,
           description: contextInput.description,
           minimalPrompt: contextInput.minimalPrompt,
+          blogMode: contextInput.blogMode,
           models: models,
           signal: controller ? controller.signal : undefined,
           onContentSafety: function () {

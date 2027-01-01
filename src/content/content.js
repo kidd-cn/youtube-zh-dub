@@ -37,6 +37,7 @@
       asrFallbackEnabled: s.asrFallbackEnabled !== false,
       ttsProvider: s.ttsProvider || 'auto',
       voiceName: s.voiceName || '',
+      blogMode: !!s.blogMode,
       hasApiKey: !!s.hasApiKey,
       minimaxVoiceName: s.minimaxVoiceName || '',
       doubaoVoiceName: s.doubaoVoiceName || '',
@@ -47,6 +48,8 @@
     };
   }
   let settings = normalizePublicSettings({});
+  // 博客模式：字幕模式的原始逐句 units 保留副本，开关切换时按模式重新合并
+  let rawCaptionUnits = null;
   // 公开设置是否已从 SW 成功拉取过。MV3 扩展重载后 SW 冷启动有竞态：boot 的首条
   // GET_PUBLIC_SETTINGS 可能失败，若无重试，本会话将一直揣着空设置（popup 显示
   // 「当前页面尚未读取到」）。tickLoop 里的兜底重试每 3s 补拉一次，成功即停。
@@ -844,6 +847,7 @@
   function startCaptions(units, kind) {
     state.mode = MODE.CAPTIONS;
     state.captionKind = kind;
+    rawCaptionUnits = Array.isArray(units) ? units : null;
     state.fatal = null;
     state.asrNeedsGesture = false;
     state.nonEnglish = false;
@@ -863,7 +867,11 @@
       const t = mainVideoAnchorTime();
       if (t != null) scheduler.setTime(t);
       scheduler.setPaused(!!(videoEl && videoEl.paused));
-      scheduler.loadUnits(units);
+      // 博客模式 + 本地引擎：按段落合并（源 units 保留在 rawCaptionUnits，开关切换时重新合并）
+      const effUnits = (settings.blogMode && settings.ttsProvider === 'local' && Y.mergeUnitsForBlog)
+        ? Y.mergeUnitsForBlog(units)
+        : units;
+      scheduler.loadUnits(effUnits);
       scheduler.setActive(true);
     }
     applyMuteState();
@@ -1108,6 +1116,7 @@
           epoch: intentEpoch,
           videoId: state.videoId,
           text: unitText,
+          blogMode: settings.blogMode === true,
           title: state.title || '',
           description: state.description || ''
         }).then(function (resp) {
@@ -1713,6 +1722,14 @@
         scheduler.skippedCount = 0;
         scheduler.overrunResyncCount = 0;
       }
+    }
+    // 博客模式开关切换：重新合并字幕单元并重载（取消当前播放，块级重对齐）
+    if (prev && prev.blogMode !== settings.blogMode && state.mode === MODE.CAPTIONS && rawCaptionUnits && scheduler) {
+      try { bgSend({ type: M.TTS_CANCEL }).then(function () {}); } catch (e) {}
+      const effUnits = (settings.blogMode && settings.ttsProvider === 'local' && Y.mergeUnitsForBlog)
+        ? Y.mergeUnitsForBlog(rawCaptionUnits)
+        : rawCaptionUnits.map(function (u) { return Object.assign({}, u); });
+      scheduler.loadUnits(effUnits);
     }
     if (!prev) return;
     const apiChanged = prev.hasApiKey !== settings.hasApiKey;

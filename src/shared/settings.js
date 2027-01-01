@@ -19,6 +19,7 @@
       out.apiKey = U.normalizeApiKey ? U.normalizeApiKey(src.apiKey) : src.apiKey.trim();
     }
     if (typeof src.enabledPreference === 'boolean') out.enabledPreference = src.enabledPreference;
+    if (typeof src.blogMode === 'boolean') out.blogMode = src.blogMode;
     if (typeof src.voiceName === 'string') out.voiceName = src.voiceName.trim();
     if (PROVIDER_VALUES.indexOf(src.ttsProvider) >= 0) out.ttsProvider = src.ttsProvider;
     [
@@ -122,6 +123,7 @@
     const key = U.normalizeApiKey ? U.normalizeApiKey(rawKey) : rawKey.trim();
     return {
       enabledPreference: !!s.enabledPreference,
+      blogMode: !!s.blogMode,
       baseRate: Number(s.baseRate) || 1,
       asrFallbackEnabled: s.asrFallbackEnabled !== false,
       ttsProvider: s.ttsProvider || 'auto',

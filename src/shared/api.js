@@ -82,6 +82,21 @@
     }
   }
 
+  // 博客模式翻译指令：整段忠实翻译——去掉逐句模式的「尽量简短/不超过可朗读时长」压缩倾向
+  //（会导致整段翻译丢句），改为完整保留原文信息与句子切分。
+  function translateSystemPromptBlog() {
+    return [
+      '你是一名专业的英译中口播翻译。用户给出的是一段完整的英文文本（可能包含多句话），请把它翻译成自然、口语化的中文，供语音朗读直接使用。',
+      '必须遵守：',
+      '1. 只输出中文译文本身，不要解释、不要总结、不要加引号、括号、markdown、编号或英文原文。',
+      '2. 忠实完整翻译：不压缩、不省略、不概括、不合并原句；保持原文的句子切分与顺序，逐句对应输出。',
+      '3. 人名、品牌、产品名保留英文或采用通行译名，不要硬译。',
+      '4. 数字、单位、年份转成中文口语读法，例如 “1998 年”写成“一九九八年”，“3.5 million”写成“三百五十万”。',
+      '5. 不添油加醋：口误或重复可以在翻译时顺带修正，但不得增删实质信息。',
+      '6. 不要输出任何不可朗读的符号（括号、星号、井号、列表符号等）。'
+    ].join('\n');
+  }
+
   function translateSystemPrompt() {
     return [
       '你是一名专业的英译中口播翻译。把用户给出的英文字幕翻译成自然、口语化的中文，供语音朗读直接使用。',
@@ -150,6 +165,13 @@
   }
 
   function buildTranslationMessages(input) {
+    if (input && input.blogMode) {
+      // 博客模式：整段忠实翻译，无标题/简介上下文、无逐句压缩指令
+      return [
+        { role: 'system', content: translateSystemPromptBlog() },
+        { role: 'user', content: '需要翻译的英文文本：\n' + String(input.text || '').trim() + '\n\n请只输出这段文本的中文口语译文，按原句顺序完整翻译：' }
+      ];
+    }
     if (input && (input.minimalPrompt || input.isolatedRetry)) {
       return buildMinimalTranslationMessages(input);
     }
@@ -185,7 +207,7 @@
       model: model,
       messages: buildTranslationMessages(input),
       temperature: 0.3,
-      max_tokens: C.MAX_OUTPUT_TOKENS || 384,
+      max_tokens: input && input.blogMode ? (C.MAX_OUTPUT_TOKENS_BLOG || 768) : (C.MAX_OUTPUT_TOKENS || 384),
       stream: false
     };
     if (modelSupportsThinkingControl(model)) body.thinking = { type: 'disabled' };
@@ -504,6 +526,7 @@
         title: useMinimal ? '' : input.title,
         description: useMinimal ? '' : input.description,
         minimalPrompt: useMinimal,
+        blogMode: !!input.blogMode,
         model: model
       });
       const attemptController = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -742,7 +765,8 @@
       chain: chain,
       title: opts.title || '',
       description: opts.description || '',
-      minimal: !!opts.minimalPrompt
+      minimal: !!opts.minimalPrompt,
+      blog: !!opts.blogMode
     })) : '';
     return [version, String(videoId || 'unknown'), kind, h, promptSig].join('::');
   }

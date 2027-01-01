@@ -734,3 +734,27 @@ test('buildCacheKey includes version, model chain and prompt context', () => {
   assert.notEqual(base, A.buildCacheKey('vid1', 'Hello world', { model: 'glm-4.7-flash', minimalPrompt: true }));
   assert.notEqual(base, A.buildCacheKey('vid1', 'Hello world', { model: 'glm-4.7-flash', version: 'v9' }));
 });
+
+test('blog mode uses dedicated prompt, higher token budget and distinct cache signature', async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url: String(url), body: init && init.body ? JSON.parse(init.body) : null });
+    return jsonResponse({
+      choices: [{ message: { content: '中文译文' } }],
+      usage: { total_tokens: 10 }
+    });
+  };
+  const input = {
+    apiKey: 'k', text: 'Hello world, this is a test.', videoId: 'v', blogMode: true,
+    models: ['glm-4.7-flash'], timeoutMs: 5000, fetchImpl: fetchImpl
+  };
+  await A.translateText(input);
+  assert.equal(seen.length, 1, '应发起一次翻译请求');
+  const body = seen[0].body;
+  assert.equal(body.max_tokens, 768, '博客模式 max_tokens 应为 768');
+  const sys = body.messages[0].content;
+  assert.ok(/完整/.test(sys), '博客翻译指令应含忠实完整翻译要求');
+  const plain = A.buildCacheKey('v', 'Hello world, this is a test.', { blogMode: false });
+  const blog = A.buildCacheKey('v', 'Hello world, this is a test.', { blogMode: true });
+  assert.notEqual(plain, blog, 'blogMode 应改变缓存签名');
+});

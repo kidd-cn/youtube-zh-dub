@@ -56,6 +56,7 @@
       voiceName: '',
       baseRate: 1.0,
       asrFallbackEnabled: true,
+      blogMode: false,
       ttsProvider: 'auto',                   // auto priority or a manual provider
       minimaxApiKey: '', minimaxGroupId: '', minimaxVoiceName: 'Chinese (Mandarin)_Sweet_Lady',
       doubaoAppId: '', doubaoAccessToken: '', doubaoCluster: 'volcano_tts', doubaoVoiceName: 'zh_female_tianmeitaozi_mars_bigtts',
@@ -105,6 +106,7 @@
     RETRY_BASE_MS: 600,
     CONTEXT_DESC_CHARS: 600,
     MAX_OUTPUT_TOKENS: 384,
+    MAX_OUTPUT_TOKENS_BLOG: 768, // 博客模式整段翻译上限（300-400 中文字译文）
     MAX_ERROR_LOG: 30,
 
     // ASR fallback

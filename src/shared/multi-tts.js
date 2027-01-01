@@ -159,6 +159,7 @@
       }
     });
     out.ttsProvider = (out.ttsProvider === 'auto' || PROVIDERS.indexOf(out.ttsProvider) >= 0) ? out.ttsProvider : 'auto';
+    out.blogMode = !!src.blogMode;
     out.azureRegion = sanitizeRegion(out.azureRegion);
     out.localEndpoint = sanitizeLocalEndpoint(out.localEndpoint);
     if (out.localRefAudio.length > LOCAL_REF_AUDIO_MAX_CHARS) out.localRefAudio = '';
@@ -939,18 +940,22 @@
     // local 引擎合成慢且耗时随句长增长：按句长伸缩，其余 provider 沿用云端首包超时。
     // 自适应层：从最近几次真实合成耗时（毫秒/字，EWMA 窗口 5）学习实际节奏并放宽预算——
     // overrun 模式下音频晚到也会完整播出，等比掐掉更划算。
+    // 博客模式（整段长文本）硬顶放宽至 90s：300 字块合成 30-60s 必须能活完预算。
     localDeadlineMs(text) {
       const chars = Math.max(1, String(text || '').length);
+      // 博客模式（整段长文本）合成预算硬顶放宽到 90s；非博客维持 15000（自适应上限 22500）
+      const formulaMax = this.settings.blogMode ? 90000 : this.localSynthMaxMs;
+      const hardCap = this.settings.blogMode ? 90000 : this.localSynthMaxMs * 1.5;
       let ms = localSynthTimeoutMsFor(text, {
         msPerChar: this.localSynthMsPerChar,
         minMs: this.localSynthMinMs,
-        maxMs: this.localSynthMaxMs
+        maxMs: formulaMax
       });
       const samples = this._localSynthPerCharMs;
       if (samples.length >= 2) {
         const avg = samples.reduce(function (a, b) { return a + b; }, 0) / samples.length;
         ms = Math.max(ms, avg * chars * 1.5 + 1500);
-        ms = Math.min(ms, this.localSynthMaxMs * 1.5);
+        ms = Math.min(ms, hardCap);
       }
       return Math.round(ms);
     }
