@@ -819,6 +819,7 @@
       this._attempt = 0;
       this._localTimeoutStreak = 0;
       this._localSynthPerCharMs = [];
+      this.busyShedCount = 0;
       this._watchdog = null;
       this._naturalStarted = false;
       this._activeController = null;
@@ -864,6 +865,7 @@
       if (prevMode !== nextMode || prevPreferred !== nextPreferred) {
         this._clearPrefetch();
         if (this.degraded) this.resetDegraded(false);
+        this.busyShedCount = 0;
       }
       const prevVoiceKey = prevPreferred !== 'browser' ? voiceFor(prevPreferred, prevSettings) : '';
       const nextVoiceKey = nextPreferred !== 'browser' ? voiceFor(nextPreferred, merged) : '';
@@ -1168,6 +1170,7 @@
       }).catch((err) => {
         if (settled || this._attempt !== attempt || this.activeId !== p.id) return;
         const code = err && err.code;
+        if (code === 'busy') this.busyShedCount += 1;
         if (code === 'cancelled') {
           settled = true;
           if (this._activeController === controller) this._activeController = null;

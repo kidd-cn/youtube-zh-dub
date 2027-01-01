@@ -521,3 +521,53 @@ test('overrun mode skips missed sentences after audio ends and resumes at the cu
   assert.equal(s.speakingIndex, 3);
   assert.equal(s.cancelledUtterances, 0);
 });
+
+// ---------------------------------------------------------------------------
+// 掉句可见化计数：跳过句数 / overrun 重同步次数
+// ---------------------------------------------------------------------------
+
+test('overrun counts late-skipped sentences and loadUnits resets them', () => {
+  const { scheduler: s } = harness([
+    [0, 3], [3.2, 6], [6.5, 9], [9.5, 12]
+  ], { overrunMaxLagSec: 8 });
+  s.setOverrunTts(true);
+  s.setTime(0);
+  s.setActive(true);
+  s.markUnit(0, 'ready', '一');
+  s.setTime(10.0);
+  s.ttsEnded(0, true); // overrun 接续：unit1/unit2 被跳过（pick 直接落在 unit3），unit3 播出
+  assert.equal(s.skippedCount, 2, 'unit1/unit2 被跳过应计数');
+  s.loadUnits([[30, 33]]);
+  assert.equal(s.skippedCount, 0, 'loadUnits 清零');
+  assert.equal(s.overrunResyncCount, 0, 'loadUnits 清零');
+});
+
+test('overrun resync beyond drift budget is counted', () => {
+  const { scheduler: s } = harness([[0, 3], [3.2, 6]], { overrunMaxLagSec: 8 });
+  s.setOverrunTts(true);
+  s.setTime(0);
+  s.setActive(true);
+  s.markUnit(0, 'ready', '一');
+  s.setTime(12); // cur.end 3 + overrunMaxLagSec 8 = 11 预算外 → overrun 重同步
+  assert.equal(s.overrunResyncCount, 1);
+  assert.equal(s.cancelledUtterances, 1);
+  s.seeked(0);
+  s.setTime(12);
+  assert.equal(s.overrunResyncCount, 2);
+});
+
+test('non-overrun drop-stale and resync-lag do not count into overrun/skip counters', () => {
+  const a = harness([[0, 3], [3.2, 6]]);
+  a.scheduler.setTime(0);
+  a.scheduler.setActive(true);
+  a.scheduler.setTime(3.3); // drop-stale（非 overrun）
+  assert.equal(a.scheduler.skippedCount, 0);
+  assert.equal(a.scheduler.overrunResyncCount, 0);
+
+  const b = harness([[0, 2], [10, 12]], { resyncLagSec: 2.5 });
+  b.scheduler.setTime(0);
+  b.scheduler.setActive(true);
+  b.scheduler.setTime(4.6); // resync-lag（非 overrun）
+  assert.equal(b.scheduler.skippedCount, 0);
+  assert.equal(b.scheduler.overrunResyncCount, 0);
+});

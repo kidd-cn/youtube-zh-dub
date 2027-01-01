@@ -101,6 +101,8 @@
       this.pausedForAd = false;
       this.lastFinishedIndex = -1;
       this.cancelledUtterances = 0;
+      this.skippedCount = 0;
+      this.overrunResyncCount = 0;
       this.overrunTts = opts.overrunTts === true;
     }
 
@@ -128,6 +130,8 @@
       this.speaking = false;
       this.ttsPaused = false;
       this.pausedForAd = false;
+      this.skippedCount = 0;
+      this.overrunResyncCount = 0;
       if (this.active) this.tick();
     }
 
@@ -254,6 +258,8 @@
       this.manualOriginal = next;
       if (next) {
         this._cancel('manual-original');
+        this.skippedCount = 0;
+        this.overrunResyncCount = 0;
       } else {
         this.lastFinishedIndex = -1;
         this.ttsPaused = false;
@@ -339,7 +345,10 @@
               // overrun 模式：本地音频自然播完（句子完整），结束后由 late-start 规则
               // 跳过已错过的时间窗；漂移超过 overrunMaxLagSec 才强制重同步。
               keep = t <= cur.end + this.opts.overrunMaxLagSec;
-              if (!keep) this._cancel('resync-lag-overrun');
+              if (!keep) {
+                this.overrunResyncCount += 1;
+                this._cancel('resync-lag-overrun');
+              }
             } else {
               this._cancel('drop-stale');
             }
@@ -372,8 +381,13 @@
       const late = t - unit.start;
       if (late > this.opts.lateStartMaxSec) {
         // Too late to start without exceeding the lag budget: skip to avoid accumulating delay.
+        this.skippedCount += 1;
         this.lastFinishedIndex = unit.index;
         return;
+      }
+      // overrun 接续跳过的中间句（pick 越过 lastFinishedIndex 直达当前窗）计入掉句统计
+      if (this.lastFinishedIndex >= 0 && unit.index > this.lastFinishedIndex + 1) {
+        this.skippedCount += unit.index - this.lastFinishedIndex - 1;
       }
 
       const rate = computeEffectiveRate({

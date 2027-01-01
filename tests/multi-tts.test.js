@@ -1151,3 +1151,31 @@ test('other 400 errors do not trigger ref_id recovery', async () => {
   );
   assert.equal(calls, 1, '非过期类 400 不应触发重传');
 });
+
+// ---------------------------------------------------------------------------
+// busy 补位计数
+// ---------------------------------------------------------------------------
+
+test('busy sheds are counted per playback sentence', async () => {
+  const { manager } = makeManager(async () => (
+    { ok: false, status: 503, text: async () => 'busy' }
+  ), { settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' })) });
+  manager.speak({ id: 'c1', text: '一', rate: 1, voiceName: '' });
+  await flush();
+  manager.speak({ id: 'c2', text: '二', rate: 1, voiceName: '' });
+  await flush();
+  manager.speak({ id: 'c3', text: '三', rate: 1, voiceName: '' });
+  await flush();
+  assert.equal(manager.busyShedCount, 3);
+});
+
+test('busy shed count resets when the preferred provider changes', async () => {
+  const { manager } = makeManager(async () => (
+    { ok: false, status: 503, text: async () => 'busy' }
+  ), { settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local' })) });
+  manager.speak({ id: 'c1', text: '一', rate: 1, voiceName: '' });
+  await flush();
+  assert.equal(manager.busyShedCount, 1);
+  manager.setSettings({ ttsProvider: 'azure', azureSpeechKey: 'az-key', azureRegion: 'eastasia' });
+  assert.equal(manager.busyShedCount, 0);
+});

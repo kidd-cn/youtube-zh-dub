@@ -227,6 +227,8 @@
       adActive: state.adActive,
       asrNeedsGesture: state.asrNeedsGesture,
       hasApiKey: !!settings.hasApiKey,
+      skippedCount: scheduler ? scheduler.skippedCount : 0,
+      overrunResyncCount: scheduler ? scheduler.overrunResyncCount : 0,
       asrFallbackEnabled: !!settings.asrFallbackEnabled,
       baseRate: settings.baseRate,
       voiceName: settings.voiceName,
@@ -1705,7 +1707,13 @@
   }
 
   function handleSettingsApplied(prev) {
-    if (scheduler) scheduler.setBaseRate(settings.baseRate);
+    if (scheduler) {
+      scheduler.setBaseRate(settings.baseRate);
+      if (prev && prev.ttsProvider !== settings.ttsProvider) {
+        scheduler.skippedCount = 0;
+        scheduler.overrunResyncCount = 0;
+      }
+    }
     if (!prev) return;
     const apiChanged = prev.hasApiKey !== settings.hasApiKey;
     const asrChanged = prev.asrFallbackEnabled !== settings.asrFallbackEnabled;
