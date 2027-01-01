@@ -60,6 +60,11 @@ class QwenEngine:
             device_map=self.device,
             dtype=torch_dtype,
         )
+        # transformers 在 pad_token_id 未设置时每次生成都打印一条提示；提前固化成
+        # 它本来就会默认采用的 eos 值，消音且行为零变化。
+        gen_cfg = getattr(self._model, "generation_config", None)
+        if gen_cfg is not None and getattr(gen_cfg, "pad_token_id", None) is None:
+            gen_cfg.pad_token_id = getattr(gen_cfg, "eos_token_id", None)
 
     def _preprocess_ref(self, ref_audio_bytes: bytes) -> np.ndarray:
         """按内容 sha256 缓存 16k 单声道 float32 参考音频，避免每句重复解码/重采样。"""
