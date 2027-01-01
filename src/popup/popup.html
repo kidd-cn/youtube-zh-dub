@@ -11,282 +11,296 @@
     <header class="header">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">中</div>
-        <div>
-          <h1>YouTube 中文配音</h1>
-          <p class="subtitle">英文语音 → 中文口播 · 本机 BYOK</p>
-        </div>
+        <h1>YouTube 中文配音</h1>
       </div>
       <span class="badge" id="privacy-badge" title="仅保存在本机，无后端、无埋点">本地直连</span>
     </header>
 
-    <section class="card" id="video-card">
-      <div class="card-head">
-        <span class="status-dot" id="status-dot"></span>
-        <span class="status-label" id="status-label">未检测到视频</span>
-        <span class="mode-pill" id="mode-pill" hidden></span>
-      </div>
-      <div class="video-title" id="video-title">请打开 youtube.com 普通视频页</div>
-      <div class="message" id="message" hidden></div>
+    <section class="view" id="view-control">
+      <section class="card" id="video-card">
+        <div class="card-head">
+          <span class="status-dot" id="status-dot"></span>
+          <span class="status-label" id="status-label">未检测到视频</span>
+          <span class="mode-pill" id="mode-pill" hidden></span>
+        </div>
+        <div class="video-title" id="video-title">请打开 youtube.com 普通视频页</div>
+        <div class="message" id="message" hidden></div>
 
-      <div class="sentence-box" id="sentence-box" hidden>
-        <div class="sentence-label">当前朗读的中文句子</div>
-        <div class="sentence-zh" id="current-sentence">—</div>
-        <div class="sentence-en" id="current-original"></div>
-      </div>
+        <div class="sentence-box" id="sentence-box" hidden>
+          <div class="sentence-label">当前朗读的中文句子</div>
+          <div class="sentence-zh" id="current-sentence">—</div>
+          <div class="sentence-en" id="current-original"></div>
+        </div>
 
-      <div class="provider-status" id="provider-status" hidden></div>
-      <div class="drop-stats" id="drop-stats" hidden></div>
+        <div class="asr-grant" id="asr-grant" hidden>
+          <div class="asr-grant-text">Chrome 需要用扩展图标点击授权一次，才能捕获标签页音频做 ASR 备用。</div>
+          <button type="button" class="btn btn-primary btn-block" id="btn-asr-grant">启用 ASR 备用</button>
+        </div>
 
-      <div class="asr-grant" id="asr-grant" hidden>
-        <div class="asr-grant-text">Chrome 需要用扩展图标点击授权一次，才能捕获标签页音频做 ASR 备用。</div>
-        <button type="button" class="btn btn-primary btn-block" id="btn-asr-grant">启用 ASR 备用</button>
-      </div>
+        <div class="card-actions" id="card-actions" hidden>
+          <button type="button" class="btn btn-ghost" id="btn-retry">重试当前视频</button>
+        </div>
+      </section>
 
-      <div class="card-actions" id="card-actions" hidden>
-        <button type="button" class="btn btn-ghost" id="btn-retry">重试当前视频</button>
-      </div>
-    </section>
+      <section class="card source-row">
+        <span class="provider-inline" id="provider-inline"></span>
+        <span class="provider-status" id="provider-status" hidden></span>
+        <div class="drop-stats" id="drop-stats" hidden></div>
+        <button type="button" class="btn btn-ghost btn-small" id="btn-open-settings" title="设置">⚙ 设置</button>
+      </section>
 
-    <section class="card controls">
-      <div class="control-row">
-        <div class="control-text">
-          <div class="control-title">中文配音总开关</div>
-          <div class="control-hint">首次手动开启后会记住偏好，后续英文视频自动开启</div>
-        </div>
-        <label class="switch" title="中文配音总开关">
-          <input type="checkbox" id="toggle-total">
-          <span class="slider"></span>
-        </label>
-      </div>
-      <div class="divider"></div>
-      <div class="control-row">
-        <div class="control-text">
-          <div class="control-title">切回原声</div>
-          <div class="control-hint">手动切回后保持原声，直到你再次点回中文配音</div>
-        </div>
-        <label class="switch" title="切回原声">
-          <input type="checkbox" id="toggle-original">
-          <span class="slider"></span>
-        </label>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="section-title">设置</div>
-
-      <div class="field">
-        <label class="field-label" for="input-apikey">GLM API Key</label>
-        <div class="key-row">
-          <input type="password" id="input-apikey" class="input" placeholder="粘贴智谱开放平台 API Key" autocomplete="off" spellcheck="false">
-          <button type="button" class="btn btn-primary btn-small" id="btn-save-key">保存</button>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-test-key" title="调用一次 glm-4.7-flash 验证 Key 与网络">测试 Key</button>
-        </div>
-        <div class="field-hint">用于字幕翻译/ASR；智谱 TTS 留空时可复用此 Key。仅保存在本机 <code>chrome.storage.local</code>，只发送至 <code>open.bigmodel.cn</code>。</div>
-        <div class="save-note" id="key-note" hidden></div>
-        <div class="key-status" id="key-status" aria-live="polite"></div>
-        <div class="key-status" id="bg-status" aria-live="polite">后台服务：检测中…</div>
-      </div>
-
-      <div class="field">
-        <div class="field-label-row">
-          <span class="field-label">音源</span>
-          <span class="provider-inline" id="provider-inline"></span>
-        </div>
-        <div class="provider-row" role="radiogroup" aria-label="音源选择">
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-auto" value="auto"> <span>自动（按优先级选首个已配置：MiniMax → 豆包 → 智谱 → Azure → 本地）</span></label>
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-minimax" value="minimax"> <span>MiniMax</span></label>
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-doubao" value="doubao"> <span>豆包（火山引擎语音合成）</span></label>
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-zhipu" value="zhipu"> <span>智谱 GLM-TTS</span></label>
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-azure" value="azure"> <span>Azure Speech</span></label>
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-local" value="local"> <span>本地引擎（我的声音 · 克隆）</span></label>
-          <label class="radio"><input type="radio" name="tts-provider" id="provider-browser" value="browser"> <span>浏览器内置语音</span></label>
-        </div>
-        <div class="field-hint" id="provider-hint">自动模式按优先级选择首个凭据完整的自然语音服务；失败或首音频超过 3 秒只回退浏览器内置，不会自动改用其他云服务。手动选择会记住。</div>
-        <div class="provider-config-hint" id="provider-config-hint"></div>
-        <div class="save-note" id="provider-note" hidden></div>
-      </div>
-
-      <div class="field provider-block" id="minimax-field">
-        <div class="field-label-row">
-          <label class="field-label" for="input-minimax-key">MiniMax</label>
-          <span class="provider-inline" id="minimax-config-status"></span>
-        </div>
-        <div class="cred-grid">
-          <label class="cred-field" for="input-minimax-key">
-            <span class="cred-label">API Key</span>
-            <input type="password" id="input-minimax-key" class="input" placeholder="MiniMax API Key" autocomplete="off" spellcheck="false">
-          </label>
-          <label class="cred-field" for="input-minimax-group">
-            <span class="cred-label">Group ID</span>
-            <input type="text" id="input-minimax-group" class="input" placeholder="Group ID" autocomplete="off" spellcheck="false">
-          </label>
-        </div>
-        <div class="field-hint">在 MiniMax 开放平台获取 <b>API Key</b> 与 <b>Group ID</b>；仅存本机，只发送至 <code>api.minimax.io</code>。</div>
-        <div class="field-label-row voice-row">
-          <label class="field-label" for="select-minimax-voice">MiniMax 音色</label>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-minimax">试听</button>
-        </div>
-        <select id="select-minimax-voice" class="input select"></select>
-        <div class="field-hint" id="minimax-voice-hint">优先拉取官方中文音色列表；失败时使用内置官方音色清单。</div>
-      </div>
-
-      <div class="field provider-block" id="doubao-field">
-        <div class="field-label-row">
-          <label class="field-label" for="input-doubao-appid">豆包（火山引擎语音合成）</label>
-          <span class="provider-inline" id="doubao-config-status"></span>
-        </div>
-        <div class="cred-grid">
-          <label class="cred-field" for="input-doubao-appid">
-            <span class="cred-label">AppID</span>
-            <input type="text" id="input-doubao-appid" class="input" placeholder="AppID" autocomplete="off" spellcheck="false">
-          </label>
-          <label class="cred-field" for="input-doubao-token">
-            <span class="cred-label">Access Token</span>
-            <input type="password" id="input-doubao-token" class="input" placeholder="Access Token" autocomplete="off" spellcheck="false">
-          </label>
-        </div>
-        <label class="cred-field cred-field-full" for="input-doubao-cluster">
-          <span class="cred-label">Cluster（默认 volcano_tts）</span>
-          <input id="input-doubao-cluster" class="input" placeholder="Cluster（默认 volcano_tts）" autocomplete="off" spellcheck="false">
-        </label>
-        <div class="field-hint">在火山引擎语音技术控制台创建应用，获取 <b>AppID</b> 与 <b>Access Token</b>；Cluster 默认 <code>volcano_tts</code>。仅发送至 <code>openspeech.bytedance.com</code>。</div>
-        <div class="field-label-row voice-row">
-          <label class="field-label" for="select-doubao-voice">豆包音色</label>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-doubao">试听</button>
-        </div>
-        <select id="select-doubao-voice" class="input select"></select>
-        <div class="field-hint" id="doubao-voice-hint">内置 V1 HTTP 兼容的官方中文音色清单。</div>
-      </div>
-
-      <div class="field provider-block" id="zhipu-field">
-        <div class="field-label-row">
-          <label class="field-label" for="input-zhipu-key">智谱 GLM-TTS</label>
-          <span class="provider-inline" id="zhipu-config-status"></span>
-        </div>
-        <label class="cred-field cred-field-full" for="input-zhipu-key">
-          <span class="cred-label">API Key（留空时复用上方 GLM API Key）</span>
-          <input type="password" id="input-zhipu-key" class="input" placeholder="智谱 API Key（留空时复用上方 GLM API Key）" autocomplete="off" spellcheck="false">
-        </label>
-        <div class="field-hint">使用 GLM-TTS，输出 WAV；仅发送至 <code>open.bigmodel.cn</code>。</div>
-        <div class="field-label-row voice-row">
-          <label class="field-label" for="select-zhipu-voice">智谱音色</label>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-zhipu">试听</button>
-        </div>
-        <select id="select-zhipu-voice" class="input select"></select>
-        <div class="field-hint" id="zhipu-voice-hint">内置 GLM-TTS 官方中文音色清单，默认彤彤。</div>
-      </div>
-
-      <div class="field provider-block" id="azure-field">
-        <div class="field-label-row">
-          <label class="field-label" for="input-azure-key">Azure Speech</label>
-          <span class="provider-inline" id="azure-config-status"></span>
-        </div>
-        <div class="cred-grid">
-          <label class="cred-field" for="input-azure-key">
-            <span class="cred-label">Subscription Key</span>
-            <input type="password" id="input-azure-key" class="input" placeholder="Azure Speech Subscription Key" autocomplete="off" spellcheck="false">
-          </label>
-          <label class="cred-field" for="input-azure-region">
-            <span class="cred-label">Region（如 eastasia）</span>
-            <input type="text" id="input-azure-region" class="input" placeholder="Region，如 eastasia" autocomplete="off" spellcheck="false">
-          </label>
-        </div>
-        <div class="field-hint">在 Azure Portal 创建 Speech 资源后复制 <b>Key</b> 与 <b>Region</b>（例如 <code>eastasia</code>）；区域仅允许小写字母和数字。仅发送至 <code>&lt;region&gt;.tts.speech.microsoft.com</code>。</div>
-        <div class="field-label-row voice-row" id="azure-voice-field">
-          <label class="field-label" for="select-azure-voice">Azure 音色</label>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-voice" title="用当前所选音色朗读一句示例">试听</button>
-        </div>
-        <select id="select-azure-voice" class="input select"></select>
-        <div class="field-hint" id="azure-voice-hint">从 Azure HTTP 拉取中文音色；未配置或拉取失败时使用内置清单，默认晓晓。</div>
-      </div>
-
-      <div class="field provider-block" id="local-field">
-        <div class="field-label-row">
-          <label class="field-label" for="input-local-endpoint">本地引擎（我的声音）</label>
-          <span class="provider-inline" id="local-config-status"></span>
-        </div>
-        <label class="cred-field cred-field-full" for="input-local-endpoint">
-          <span class="cred-label">服务地址（默认 http://127.0.0.1:8377）</span>
-          <input id="input-local-endpoint" class="input" placeholder="http://127.0.0.1:8377" autocomplete="off" spellcheck="false">
-        </label>
-        <div class="field-label-row voice-row">
-          <label class="field-label" for="input-local-ref">参考音频（3–15 秒）</label>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-local-clear">清除</button>
-        </div>
-        <input type="file" id="input-local-ref" class="input" accept="audio/*">
-        <div class="save-note" id="local-ref-note" hidden></div>
-        <label class="cred-field cred-field-full" for="textarea-local-reftext">
-          <span class="cred-label">参考音频文字稿</span>
-          <textarea id="textarea-local-reftext" class="input" rows="3" placeholder="参考音频的逐字文字稿" spellcheck="false"></textarea>
-        </label>
-        <div class="field-label-row voice-row">
-          <label class="field-label" for="select-local-voice">本地音色</label>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-local">试听</button>
-        </div>
-        <select id="select-local-voice" class="input select"></select>
-        <div class="key-status" id="local-health-status" aria-live="polite">检测中…</div>
-        <div class="field-hint">录制约 10 秒安静环境自然说话 + 逐字文字稿；3–15 秒；仅发送至本机 127.0.0.1。需先运行仓库 local-service/（v1 仅 macOS）；本地引擎按实际音频时长自适应变速适配字幕槽位（≤1.6×，基本不变调），基础语速滑杆不直接作用于本地引擎。</div>
-      </div>
-
-      <div class="field provider-block" id="browser-voice-field">
-        <div class="field-label-row">
-          <label class="field-label" for="select-voice">中文音色（浏览器语音）</label>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-browser">试听</button>
-        </div>
-        <select id="select-voice" class="input select">
-          <option value="">自动选择（推荐中文普通话）</option>
-        </select>
-        <div class="field-hint" id="voice-hint">使用 Chrome / macOS 内置中文语音；自然语音不可用时的回退音源。</div>
-      </div>
-
-      <div class="field">
-        <div class="field-label-row">
-          <label class="field-label" for="range-rate">基础语速</label>
-          <span class="rate-value" id="rate-value">1.00x</span>
-        </div>
-        <input type="range" id="range-rate" class="range" min="0.5" max="1.3" step="0.05" value="1">
-        <div class="field-hint">译文过长时会自动加速追赶，最高 1.3x；跟不上会丢弃过时句子并重同步。</div>
-      </div>
-
-      <div class="field">
-        <div class="control-row compact">
+      <section class="card controls">
+        <div class="control-row">
           <div class="control-text">
-            <div class="control-title">ASR 备用（默认开启）</div>
-            <div class="control-hint">无英文字幕时捕获标签页音频，用 GLM-ASR-2512 分段识别（按量计费，约 ≤0.3 元/20 分钟）</div>
+            <div class="control-title">中文配音总开关</div>
+            <div class="control-hint">首次手动开启后会记住偏好，后续英文视频自动开启</div>
           </div>
-          <label class="switch" title="ASR 备用">
-            <input type="checkbox" id="toggle-asr" checked>
+          <label class="switch" title="中文配音总开关">
+            <input type="checkbox" id="toggle-total">
             <span class="slider"></span>
           </label>
         </div>
-      </div>
+        <div class="divider"></div>
+        <div class="control-row">
+          <div class="control-text">
+            <div class="control-title">切回原声</div>
+            <div class="control-hint">手动切回后保持原声，直到你再次点回中文配音</div>
+          </div>
+          <label class="switch" title="切回原声">
+            <input type="checkbox" id="toggle-original">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
 
-      <div class="field cache-field">
-        <div class="cache-row">
-          <div>
-            <div class="field-label">翻译缓存</div>
-            <div class="field-hint" id="cache-note">本地 IndexedDB（按视频 ID 缓存译文）</div>
-          </div>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-clear-cache">清空缓存</button>
+      <section class="card">
+        <div class="field" style="margin-bottom:0">
+          <div class="field-label-row"><label class="field-label" for="range-rate">基础语速</label><span class="rate-value" id="rate-value">1.00x</span></div>
+          <input type="range" id="range-rate" class="range" min="0.5" max="1.3" step="0.05" value="1">
+          <div class="field-hint">译文过长时会自动加速追赶，最高 1.3x；跟不上会丢弃过时句子并重同步。</div>
         </div>
-        <div class="cache-row">
-          <div>
-            <div class="field-label">诊断快照</div>
-            <div class="field-hint" id="diagnostics-note">导出运行指标（不含密钥与文本内容）</div>
-          </div>
-          <button type="button" class="btn btn-ghost btn-small" id="btn-export-diagnostics">导出诊断</button>
+      </section>
+
+      <details class="card errors-card" id="errors-details">
+        <summary class="errors-summary"><span class="section-title">错误记录</span><span class="errors-count" id="errors-count">暂无</span></summary>
+        <div class="errors-list" id="errors-list">
+          <div class="empty">暂无错误</div>
         </div>
-      </div>
+      </details>
     </section>
 
-    <section class="card errors-card">
-      <div class="section-title-row">
-        <div class="section-title">错误记录</div>
-        <span class="errors-count" id="errors-count">0</span>
+    <section class="view" id="view-settings" hidden>
+      <div class="settings-bar">
+        <button type="button" class="btn btn-ghost btn-small" id="btn-close-settings">← 返回</button>
+        <span class="settings-title">设置</span>
       </div>
-      <div class="errors-list" id="errors-list">
-        <div class="empty">暂无错误</div>
-      </div>
+
+      <section class="card">
+        <div class="field">
+          <label class="field-label" for="select-provider">音源</label>
+          <select id="select-provider" class="input select">
+            <option value="auto">自动（按优先级）</option>
+            <option value="minimax">MiniMax</option>
+            <option value="doubao">豆包（火山引擎）</option>
+            <option value="zhipu">智谱 GLM-TTS</option>
+            <option value="azure">Azure Speech</option>
+            <option value="local">本地引擎（我的声音）</option>
+            <option value="browser">浏览器内置语音</option>
+          </select>
+          <div class="field-hint">自动按 MiniMax → 豆包 → 智谱 → Azure → 本地 选首个已配置音源。</div>
+          <details class="hint-details">
+            <summary>详细说明</summary>
+            <div class="field-hint">自动模式按优先级选择首个凭据完整的自然语音服务；失败或首音频超过 3 秒只回退浏览器内置，不会自动改用其他云服务。手动选择会记住。</div>
+          </details>
+          <div class="provider-config-hint" id="provider-config-hint"></div>
+          <div class="save-note" id="provider-note" hidden></div>
+        </div>
+
+        <details class="field provider-block provider-details" id="minimax-field">
+          <summary class="provider-summary"><span class="field-label">MiniMax</span><span class="provider-inline" id="minimax-config-status"></span></summary>
+          <div class="provider-body">
+            <div class="cred-grid">
+              <label class="cred-field" for="input-minimax-key">
+                <span class="cred-label">API Key</span>
+                <input type="password" id="input-minimax-key" class="input" placeholder="MiniMax API Key" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="cred-field" for="input-minimax-group">
+                <span class="cred-label">Group ID</span>
+                <input type="text" id="input-minimax-group" class="input" placeholder="Group ID" autocomplete="off" spellcheck="false">
+              </label>
+            </div>
+            <div class="field-hint">仅存本机，只发送至 <code>api.minimax.io</code>。</div>
+            <details class="hint-details"><summary>如何获取</summary><div class="field-hint">在 MiniMax 开放平台获取 <b>API Key</b> 与 <b>Group ID</b>；仅存本机，只发送至 <code>api.minimax.io</code>。</div></details>
+            <div class="field-label-row voice-row">
+              <label class="field-label" for="select-minimax-voice">MiniMax 音色</label>
+              <button type="button" class="btn btn-ghost btn-small" id="btn-preview-minimax">试听</button>
+            </div>
+            <select id="select-minimax-voice" class="input select"></select>
+            <div class="field-hint" id="minimax-voice-hint">优先拉取官方中文音色列表；失败时使用内置官方音色清单。</div>
+          </div>
+        </details>
+
+        <details class="field provider-block provider-details" id="doubao-field">
+          <summary class="provider-summary"><span class="field-label">豆包（火山引擎语音合成）</span><span class="provider-inline" id="doubao-config-status"></span></summary>
+          <div class="provider-body">
+            <div class="cred-grid">
+              <label class="cred-field" for="input-doubao-appid">
+                <span class="cred-label">AppID</span>
+                <input type="text" id="input-doubao-appid" class="input" placeholder="AppID" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="cred-field" for="input-doubao-token">
+                <span class="cred-label">Access Token</span>
+                <input type="password" id="input-doubao-token" class="input" placeholder="Access Token" autocomplete="off" spellcheck="false">
+              </label>
+            </div>
+            <label class="cred-field cred-field-full" for="input-doubao-cluster">
+              <span class="cred-label">Cluster（默认 volcano_tts）</span>
+              <input id="input-doubao-cluster" class="input" placeholder="Cluster（默认 volcano_tts）" autocomplete="off" spellcheck="false">
+            </label>
+            <div class="field-hint">仅发送至 <code>openspeech.bytedance.com</code>；Cluster 默认 <code>volcano_tts</code>。</div>
+            <details class="hint-details"><summary>如何获取</summary><div class="field-hint">在火山引擎语音技术控制台创建应用，获取 <b>AppID</b> 与 <b>Access Token</b>；Cluster 默认 <code>volcano_tts</code>。仅发送至 <code>openspeech.bytedance.com</code>。</div></details>
+            <div class="field-label-row voice-row">
+              <label class="field-label" for="select-doubao-voice">豆包音色</label>
+              <button type="button" class="btn btn-ghost btn-small" id="btn-preview-doubao">试听</button>
+            </div>
+            <select id="select-doubao-voice" class="input select"></select>
+            <div class="field-hint" id="doubao-voice-hint">内置 V1 HTTP 兼容的官方中文音色清单。</div>
+          </div>
+        </details>
+
+        <details class="field provider-block provider-details" id="zhipu-field">
+          <summary class="provider-summary"><span class="field-label">智谱 GLM-TTS</span><span class="provider-inline" id="zhipu-config-status"></span></summary>
+          <div class="provider-body">
+            <label class="cred-field cred-field-full" for="input-zhipu-key">
+              <span class="cred-label">API Key（留空时复用上方 GLM API Key）</span>
+              <input type="password" id="input-zhipu-key" class="input" placeholder="智谱 API Key（留空时复用上方 GLM API Key）" autocomplete="off" spellcheck="false">
+            </label>
+            <div class="field-hint">仅发送至 <code>open.bigmodel.cn</code>。</div>
+            <details class="hint-details"><summary>说明</summary><div class="field-hint">使用 GLM-TTS，输出 WAV；仅发送至 <code>open.bigmodel.cn</code>。</div></details>
+            <div class="field-label-row voice-row">
+              <label class="field-label" for="select-zhipu-voice">智谱音色</label>
+              <button type="button" class="btn btn-ghost btn-small" id="btn-preview-zhipu">试听</button>
+            </div>
+            <select id="select-zhipu-voice" class="input select"></select>
+            <div class="field-hint" id="zhipu-voice-hint">内置 GLM-TTS 官方中文音色清单，默认彤彤。</div>
+          </div>
+        </details>
+
+        <details class="field provider-block provider-details" id="azure-field">
+          <summary class="provider-summary"><span class="field-label">Azure Speech</span><span class="provider-inline" id="azure-config-status"></span></summary>
+          <div class="provider-body">
+            <div class="cred-grid">
+              <label class="cred-field" for="input-azure-key">
+                <span class="cred-label">Subscription Key</span>
+                <input type="password" id="input-azure-key" class="input" placeholder="Azure Speech Subscription Key" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="cred-field" for="input-azure-region">
+                <span class="cred-label">Region（如 eastasia）</span>
+                <input type="text" id="input-azure-region" class="input" placeholder="Region，如 eastasia" autocomplete="off" spellcheck="false">
+              </label>
+            </div>
+            <div class="field-hint">仅发送至 <code>&lt;region&gt;.tts.speech.microsoft.com</code>；区域仅允许小写字母和数字。</div>
+            <details class="hint-details"><summary>如何获取</summary><div class="field-hint">在 Azure Portal 创建 Speech 资源后复制 <b>Key</b> 与 <b>Region</b>（例如 <code>eastasia</code>）；区域仅允许小写字母和数字。仅发送至 <code>&lt;region&gt;.tts.speech.microsoft.com</code>。</div></details>
+            <div class="field-label-row voice-row">
+              <label class="field-label" for="select-azure-voice">Azure 音色</label>
+              <button type="button" class="btn btn-ghost btn-small" id="btn-preview-voice" title="用当前所选音色朗读一句示例">试听</button>
+            </div>
+            <select id="select-azure-voice" class="input select"></select>
+            <div class="field-hint" id="azure-voice-hint">从 Azure HTTP 拉取中文音色；未配置或拉取失败时使用内置清单，默认晓晓。</div>
+          </div>
+        </details>
+
+        <details class="field provider-block provider-details" id="local-field">
+          <summary class="provider-summary"><span class="field-label">本地引擎（我的声音）</span><span class="provider-inline" id="local-config-status"></span></summary>
+          <div class="provider-body">
+            <label class="cred-field cred-field-full" for="input-local-endpoint">
+              <span class="cred-label">服务地址（默认 http://127.0.0.1:8377）</span>
+              <input id="input-local-endpoint" class="input" placeholder="http://127.0.0.1:8377" autocomplete="off" spellcheck="false">
+            </label>
+            <div class="field-label-row voice-row">
+              <label class="field-label" for="input-local-ref">参考音频（3–15 秒）</label>
+              <button type="button" class="btn btn-ghost btn-small" id="btn-local-clear">清除</button>
+            </div>
+            <input type="file" id="input-local-ref" class="input" accept="audio/*">
+            <div class="save-note" id="local-ref-note" hidden></div>
+            <label class="cred-field cred-field-full" for="textarea-local-reftext">
+              <span class="cred-label">参考音频文字稿</span>
+              <textarea id="textarea-local-reftext" class="input" rows="3" placeholder="参考音频的逐字文字稿" spellcheck="false"></textarea>
+            </label>
+            <div class="field-label-row voice-row">
+              <label class="field-label" for="select-local-voice">本地音色</label>
+              <button type="button" class="btn btn-ghost btn-small" id="btn-preview-local">试听</button>
+            </div>
+            <select id="select-local-voice" class="input select"></select>
+            <div class="key-status" id="local-health-status" aria-live="polite">检测中…</div>
+            <div class="field-hint">仅发送至本机 127.0.0.1；参考音频 3–15 秒。</div>
+            <details class="hint-details"><summary>说明</summary><div class="field-hint">录制约 10 秒安静环境自然说话 + 逐字文字稿；3–15 秒；仅发送至本机 127.0.0.1。需先运行仓库 local-service/（v1 仅 macOS）；本地引擎按实际音频时长自适应变速适配字幕槽位（≤1.6×，基本不变调），基础语速滑杆不直接作用于本地引擎。</div></details>
+          </div>
+        </details>
+
+        <details class="field provider-block provider-details" id="browser-voice-field">
+          <summary class="provider-summary"><span class="field-label">浏览器内置语音</span></summary>
+          <div class="provider-body">
+            <div class="field-label-row voice-row">
+              <label class="field-label" for="select-voice">中文音色（浏览器语音）</label>
+              <button type="button" class="btn btn-ghost btn-small" id="btn-preview-browser">试听</button>
+            </div>
+            <select id="select-voice" class="input select">
+              <option value="">自动选择（推荐中文普通话）</option>
+            </select>
+            <div class="field-hint" id="voice-hint">使用 Chrome / macOS 内置中文语音；自然语音不可用时的回退音源。</div>
+          </div>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="section-title">翻译 Key</div>
+        <div class="field">
+          <label class="field-label" for="input-apikey">GLM API Key</label>
+          <div class="key-row">
+            <input type="password" id="input-apikey" class="input" placeholder="粘贴智谱开放平台 API Key" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn-primary btn-small" id="btn-save-key">保存</button>
+            <button type="button" class="btn btn-ghost btn-small" id="btn-test-key" title="调用一次 glm-4.7-flash 验证 Key 与网络">测试 Key</button>
+          </div>
+          <div class="field-hint">仅存本机 <code>chrome.storage.local</code>，只发送至 <code>open.bigmodel.cn</code>。</div>
+          <details class="hint-details"><summary>如何获取 / 说明</summary><div class="field-hint">用于字幕翻译/ASR；智谱 TTS 留空时可复用此 Key。仅保存在本机 <code>chrome.storage.local</code>，只发送至 <code>open.bigmodel.cn</code>。</div></details>
+          <div class="save-note" id="key-note" hidden></div>
+          <div class="key-status" id="key-status" aria-live="polite"></div>
+          <div class="key-status" id="bg-status" aria-live="polite">后台服务：检测中…</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-title">高级与维护</div>
+        <div class="field">
+          <div class="control-row compact">
+            <div class="control-text">
+              <div class="control-title">ASR 备用（默认开启）</div>
+              <div class="control-hint">无英文字幕时捕获标签页音频，用 GLM-ASR-2512 分段识别（按量计费，约 ≤0.3 元/20 分钟）</div>
+            </div>
+            <label class="switch" title="ASR 备用">
+              <input type="checkbox" id="toggle-asr" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+        <div class="field cache-field">
+          <div class="cache-row">
+            <div>
+              <div class="field-label">翻译缓存</div>
+              <div class="field-hint" id="cache-note">本地 IndexedDB（按视频 ID 缓存译文）</div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-small" id="btn-clear-cache">清空缓存</button>
+          </div>
+          <div class="cache-row">
+            <div>
+              <div class="field-label">诊断快照</div>
+              <div class="field-hint" id="diagnostics-note">导出运行指标（不含密钥与文本内容）</div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-small" id="btn-export-diagnostics">导出诊断</button>
+          </div>
+        </div>
+      </section>
     </section>
 
     <footer class="footer">

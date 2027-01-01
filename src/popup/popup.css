@@ -86,10 +86,12 @@ h1 {
   letter-spacing: 0.2px;
 }
 
-.subtitle {
-  margin: 1px 0 0;
-  color: var(--muted);
-  font-size: 11px;
+.header .brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  font-size: 13px;
+  box-shadow: none;
 }
 
 .badge {
@@ -303,15 +305,6 @@ h1 {
   margin-bottom: 9px;
 }
 
-.section-title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 7px;
-}
-
-.section-title-row .section-title { margin-bottom: 0; }
-
 .field { margin-bottom: 12px; }
 .field:last-child { margin-bottom: 0; }
 
@@ -513,28 +506,67 @@ h1 {
 }
 
 /* --- M2: provider selection, credentials & grouped voice lists --- */
-.provider-row {
+.view {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-bottom: 2px;
+  gap: 10px;
 }
 
-.provider-row .radio {
+.view[hidden] { display: none; }
+
+.source-row {
   display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  font-size: 12.5px;
-  color: var(--text);
-  cursor: pointer;
-  line-height: 1.35;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
-.provider-row .radio input[type="radio"] {
-  accent-color: var(--accent);
-  margin: 2px 0 0;
-  flex: 0 0 auto;
+.source-row .provider-status { flex: 1 0 100%; margin-top: 0; }
+.source-row .drop-stats { margin-top: 0; }
+.source-row #btn-open-settings { margin-left: auto; }
+
+.settings-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
+
+.settings-title {
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.provider-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  list-style: none;
+}
+
+.provider-summary::-webkit-details-marker { display: none; }
+
+.provider-summary .field-label { margin-bottom: 0; }
+
+.provider-details[open] .provider-summary { margin-bottom: 8px; }
+
+.provider-body { min-width: 0; }
+
+.hint-details { margin-top: 4px; }
+.hint-details > summary { cursor: pointer; font-size: 11px; color: var(--muted); }
+.hint-details > .field-hint { margin-top: 4px; }
+
+.errors-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  list-style: none;
+}
+
+.errors-summary::-webkit-details-marker { display: none; }
+.errors-summary .section-title { margin-bottom: 0; }
+.errors-card[open] .errors-summary { margin-bottom: 7px; }
 
 .provider-inline {
   font-size: 11px;
