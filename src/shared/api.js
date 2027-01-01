@@ -93,7 +93,8 @@
       '3. 人名、品牌、产品名保留英文或采用通行译名，不要硬译。',
       '4. 数字、单位、年份转成中文口语读法，例如 “1998 年”写成“一九九八年”，“3.5 million”写成“三百五十万”。',
       '5. 不添油加醋：口误或重复可以在翻译时顺带修正，但不得增删实质信息。',
-      '6. 不要输出任何不可朗读的符号（括号、星号、井号、列表符号等）。'
+      '6. 不要输出任何不可朗读的符号（括号、星号、井号、列表符号等）。',
+      '7. 删除口头填充词：源文里的 um、uh、er、you know、I mean、like（作口头禅时）以及对应的“呃”“嗯”“那个”“就是说”等，一律不译不出；有语法功能的语气词（疑问“吗”、感叹“啊”等）正常保留。'
     ].join('\n');
   }
 
@@ -102,11 +103,12 @@
       '你是一名专业的英译中口播翻译。把用户给出的英文字幕翻译成自然、口语化的中文，供语音朗读直接使用。',
       '必须遵守：',
       '1. 只输出中文译文本身，不要解释、不要总结、不要加引号、括号、markdown、编号或英文原文。',
-      '2. 口语化、自然、适合朗读；不要书面语腔调；在语义准确的前提下尽量简短，不超过原句可朗读时长。',
+      '2. 口语化、自然、适合朗读；不要书面语腔调；在语义准确的前提下尽量简短，不超过原句可朗读时长；不要为了口语化而添加冗余语气词。',
       '3. 人名、品牌、产品名保留英文或采用通行译名，不要硬译；利用视频标题和简介统一人名、术语译法。',
       '4. 数字、单位、年份转成中文口语读法，例如 “1998 年”写成“一九九八年”，“3.5 million”写成“三百五十万”。',
       '5. 不添油加醋：不总结、不解释、不省略信息；口误或重复可以在翻译时顺带修正。',
-      '6. 不要输出任何不可朗读的符号（括号、星号、井号、列表符号等）。'
+      '6. 不要输出任何不可朗读的符号（括号、星号、井号、列表符号等）。',
+      '7. 删除口头填充词：源文里的 um、uh、er、you know、I mean、like（作口头禅时）以及对应的“呃”“嗯”“那个”“就是说”等，一律不译不出；有语法功能的语气词（疑问“吗”、感叹“啊”等）正常保留。'
     ].join('\n');
   }
 
@@ -748,7 +750,7 @@
     });
   }
 
-  const CACHE_KEY_VERSION = 'v2';
+  const CACHE_KEY_VERSION = 'v3'; // v3: 翻译指令加去填充词规则（2027-01-01）
 
   function buildCacheKey(videoId, sourceText, options) {
     const opts = options || {};
@@ -766,7 +768,8 @@
       title: opts.title || '',
       description: opts.description || '',
       minimal: !!opts.minimalPrompt,
-      blog: !!opts.blogMode
+      blog: !!opts.blogMode,
+      promptVer: opts.promptVer || 1
     })) : '';
     return [version, String(videoId || 'unknown'), kind, h, promptSig].join('::');
   }
@@ -777,6 +780,7 @@
     cancelledError: cancelledError,
     CACHE_KEY_VERSION: CACHE_KEY_VERSION,
     translateSystemPrompt: translateSystemPrompt,
+    translateSystemPromptBlog: translateSystemPromptBlog,
     translateMinimalSystemPrompt: translateMinimalSystemPrompt,
     trimContext: trimContext,
     buildMinimalTranslationMessages: buildMinimalTranslationMessages,

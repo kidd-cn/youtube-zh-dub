@@ -758,3 +758,17 @@ test('blog mode uses dedicated prompt, higher token budget and distinct cache si
   const blog = A.buildCacheKey('v', 'Hello world, this is a test.', { blogMode: true });
   assert.notEqual(plain, blog, 'blogMode 应改变缓存签名');
 });
+
+test('translation prompts strip filler particles and version the cache signature', () => {
+  const sys = A.translateSystemPrompt();
+  assert.ok(/口头填充词|填充性语气词/.test(sys), '逐句指令应包含去填充词要求');
+  assert.ok(/um|uh/i.test(sys), '逐句指令应点名英文填充词');
+  const blog = A.translateSystemPromptBlog();
+  assert.ok(/口头填充词|填充性语气词/.test(blog), '博客指令应包含去填充词要求');
+  // prompt 版本进缓存签名：版本变化 → 同参数缓存键不同（旧填充词译文不再命中）
+  const k1 = A.buildCacheKey('v', 'Hello', { promptVer: 1 });
+  const k2 = A.buildCacheKey('v', 'Hello', { promptVer: 2 });
+  assert.notEqual(k1, k2, 'promptVer 应参与缓存签名');
+  const k1b = A.buildCacheKey('v', 'Hello', { promptVer: 1 });
+  assert.equal(k1, k1b, '同参数签名应稳定');
+});
