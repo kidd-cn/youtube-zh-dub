@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const C = require('../src/shared/constants.js');
 require('../src/shared/util.js');
 const S = require('../src/shared/settings.js');
+const MT = require('../src/shared/multi-tts.js');
 
 test('sanitizeSettings applies defaults and clamps baseRate', () => {
   const s = S.sanitizeSettings({});
@@ -191,4 +192,12 @@ test('blogMode sanitizes and surfaces in public settings', () => {
   assert.equal(off.blogMode, false, '默认应为关');
   const pub = S.toPublicSettings({ blogMode: true, apiKey: 'k' });
   assert.equal(pub.blogMode, true);
+});
+
+test('pickTtsSettings carries blogMode to the offscreen TTS settings payload', () => {
+  // 缺这个 key = SW → offscreen 的设置负载丢 blogMode，本地 deadline 90s 硬顶静默失效。
+  const tts = S.pickTtsSettings({ blogMode: true, ttsProvider: 'local', localEndpoint: 'http://127.0.0.1:8377' });
+  assert.equal(tts.blogMode, true, 'offscreen 设置负载必须携带 blogMode');
+  assert.equal(MT.normalizeTtsSettings(Object.assign({}, tts)).blogMode, true, 'offscreen 归一化后仍保留');
+  assert.equal(MT.normalizeTtsSettings({}).blogMode, false, '缺省归一化为关');
 });

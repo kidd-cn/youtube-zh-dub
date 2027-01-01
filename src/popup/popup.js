@@ -285,6 +285,7 @@
     $('toggle-asr').checked = settings.asrFallbackEnabled !== false;
     const blogToggle = $('toggle-blog');
     if (blogToggle) blogToggle.checked = settings.blogMode === true;
+    renderBlogNote();
     const rate = Number(settings.baseRate) || 1;
     $('range-rate').value = String(rate);
     $('rate-value').textContent = rate.toFixed(2) + 'x';
@@ -310,6 +311,17 @@
     el.textContent = text;
     el.hidden = !text;
     el.classList.toggle('err', !!isErr);
+  }
+
+  // 博客模式开着但音源非本地：动态提示「需本地引擎、维持逐句」（配音侧同样维持逐句）。
+  function renderBlogNote() {
+    const el = $('blog-note');
+    if (!el) return;
+    if (settings.blogMode === true && (settings.ttsProvider || 'auto') !== 'local') {
+      showNote(el, '博客模式需本地引擎：当前音源为「' + providerLabel(settings.ttsProvider || 'auto') + '」，配音维持逐句模式。', true);
+    } else {
+      showNote(el, '', false);
+    }
   }
 
   async function saveSettings(partial) {
@@ -1088,6 +1100,7 @@
 
     $('toggle-blog').addEventListener('change', async function (e) {
       settings = await saveSettings({ blogMode: !!e.target.checked });
+      renderBlogNote();
       await sendTab({ type: M.SETTINGS_CHANGED });
       pollProviderState();
     });

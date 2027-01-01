@@ -145,7 +145,7 @@
 
   // Offscreen TTS 文档只需这些字段；参考音频/凭据不随每次设置变更重复推送。
   const TTS_SETTING_KEYS = [
-    'ttsProvider', 'voiceName',
+    'ttsProvider', 'voiceName', 'blogMode',
     'minimaxApiKey', 'minimaxGroupId', 'minimaxVoiceName',
     'doubaoAppId', 'doubaoAccessToken', 'doubaoCluster', 'doubaoVoiceName',
     'zhipuApiKey', 'zhipuVoiceName',

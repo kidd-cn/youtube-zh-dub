@@ -168,7 +168,7 @@ function createHarness(opts) {
         onMessage: { addListener(fn) { runtimeListener = fn; } }
       }
     },
-    YTZH: Object.assign({}, C, U, Cap, Adapter, { DubScheduler: Sch.DubScheduler })
+    YTZH: Object.assign({}, C, U, Cap, Sch, Adapter, { DubScheduler: Sch.DubScheduler })
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
@@ -337,4 +337,124 @@ test('P1-5: network failure without fallback surfaces retryable error instead of
   assert.match(state.message, /网络/);
   assert.equal(h.outbound.some((m) => m.type === M.START_ASR), false);
   assert.equal(h.outbound.some((m) => m.type === M.TRANSLATE), false);
+});
+
+// —— 博客模式（段落级流式配音）：全链路门控与翻转重对齐 ——
+
+test('blog mode: local engine + captions merges units into one block, TRANSLATE carries blogMode=true', async () => {
+  const held = [];
+  const h = createHarness({
+    publicSettings: { blogMode: true, ttsProvider: 'local' },
+    onTranslate(msg, respond) { held.push({ msg, respond }); }
+  });
+  assert.ok(await h.waitFor(() => held.length >= 1));
+  const first = held[0].msg;
+  assert.equal(first.blogMode, true, 'TRANSLATE 必须携带 blogMode=true');
+  assert.ok(String(first.text).includes('First sentence here.'), '首块应含首句');
+  assert.ok(String(first.text).includes('Third sentence is short.'), '三句字幕 gap<1.5s 应合并为同一块');
+  const state = await h.contentSend({ type: M.GET_STATE });
+  assert.equal(state.mode, 'captions');
+  assert.equal(state.modeLabel.includes('本地引擎'), false, '博客模式生效时不应出现非本地提示');
+});
+
+test('blog mode: non-local provider keeps sentence units, blogMode=false and page hint shows', async () => {
+  const held = [];
+  const h = createHarness({
+    publicSettings: { blogMode: true, ttsProvider: 'minimax' },
+    onTranslate(msg, respond) { held.push({ msg, respond }); }
+  });
+  assert.ok(await h.waitFor(() => held.length >= 1));
+  assert.equal(held[0].msg.blogMode, false, '非本地音源不得携带 blogMode');
+  const firstText = String(held[0].msg.text);
+  assert.ok(firstText.includes('First sentence here.'), '维持逐句翻译');
+  assert.equal(firstText.includes('Third sentence is short.'), false, '不得把段落合并进首句');
+  const state = await h.contentSend({ type: M.GET_STATE });
+  assert.match(state.modeLabel, /本地引擎/, 'modeLabel 应提示博客模式需本地引擎');
+  assert.match(state.modeLabel, /逐句/, '提示应说明维持逐句');
+});
+
+test('blog mode: ASR mode never carries blogMode (ASR is a blog non-goal)', async () => {
+  const held = [];
+  const h = createHarness({
+    publicSettings: { blogMode: true, ttsProvider: 'local' },
+    withTracks: false,
+    onTranslate(msg, respond) { held.push({ msg, respond }); }
+  });
+  assert.ok(await h.waitFor(() => h.outbound.some((m) => m.type === M.START_ASR)));
+  const startMsg = h.outbound.find((m) => m.type === M.START_ASR);
+  await h.contentSend({ type: M.ASR_CAPTURE_STARTED, captureId: startMsg.captureId, epoch: startMsg.epoch });
+  await h.contentSend({
+    type: M.ASR_RESULT, captureId: startMsg.captureId, epoch: startMsg.epoch,
+    text: 'ASR BLOG LEAK CHECK', durationMs: 1000, rate: 1
+  });
+  assert.ok(await h.waitFor(() => held.some((x) => String(x.msg.text).includes('ASR BLOG LEAK CHECK'))));
+  const msg = held.find((x) => String(x.msg.text).includes('ASR BLOG LEAK CHECK')).msg;
+  assert.equal(msg.blogMode, false, 'ASR 段翻译不得携带 blogMode');
+});
+
+test('blog mode toggle: reload units, cancel playback and in-flight translation, stale responses dropped', async () => {
+  const held = [];
+  const translateCancels = [];
+  const h = createHarness({
+    publicSettings: { blogMode: false, ttsProvider: 'local' },
+    onTranslate(msg, respond) { held.push({ msg, respond }); },
+    onBg(msg, respond) {
+      if (msg.type === M.TRANSLATE_CANCEL) translateCancels.push(msg.requestIds || []);
+      respond({ ok: true });
+    }
+  });
+  assert.ok(await h.waitFor(() => held.length >= 1));
+  const firstRequestId = held[0].msg.requestId;
+  assert.equal(held[0].msg.blogMode, false);
+
+  h.publicSettings.blogMode = true;
+  await h.contentSend({ type: M.SETTINGS_CHANGED });
+  await h.flush();
+
+  assert.ok(h.outbound.some((m) => m.type === M.TTS_CANCEL), '翻转必须取消当前播放');
+  assert.ok(translateCancels.some((ids) => ids.includes(firstRequestId)), '在途逐句翻译必须被取消');
+  assert.ok(
+    await h.waitFor(() => held.some((x) => x.msg.blogMode === true)),
+    '翻转后应立即发起新的块级翻译（不被旧 inflight 阻塞）'
+  );
+  const merged = held.find((x) => x.msg.blogMode === true).msg;
+  assert.ok(String(merged.text).includes('First sentence here.'), '翻转后重新合并为块');
+  assert.ok(String(merged.text).includes('Third sentence is short.'), '翻转后重新合并为块');
+
+  // 翻转前的陈旧逐句响应：必须被丢弃，不得把块标记 ready 并播出
+  held[0].respond({ ok: true, translation: '过期译文' });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(
+    h.outbound.some((m) => m.type === M.TTS_SPEAK && String(m.text).includes('过期译文')),
+    false, '陈旧逐句译文不得污染新块单元'
+  );
+});
+
+test('blog mode: local->cloud provider switch reloads to sentences; cloud-side toggle never cancels playback', async () => {
+  const held = [];
+  const h = createHarness({
+    publicSettings: { blogMode: true, ttsProvider: 'local' },
+    onTranslate(msg, respond) { held.push({ msg, respond }); }
+  });
+  assert.ok(await h.waitFor(() => held.some((x) => x.msg.blogMode === true)));
+  assert.ok(String(held.find((x) => x.msg.blogMode === true).msg.text).includes('Third sentence is short.'));
+
+  // 本地 → minimax：博客配音失效，应重载为逐句（取消当前播放 + 新翻译恢复单句、blogMode=false）
+  h.publicSettings.ttsProvider = 'minimax';
+  await h.contentSend({ type: M.SETTINGS_CHANGED });
+  assert.ok(h.outbound.some((m) => m.type === M.TTS_CANCEL), '有效性变化必须取消当前播放');
+  assert.ok(
+    await h.waitFor(() => held.some((x) => x.msg.blogMode === false && !String(x.msg.text).includes('Third sentence is short.'))),
+    '切回逐句后新翻译应为单句文本'
+  );
+
+  // 云源下翻转 blogMode：博客有效性不变（始终关闭），不得打扰当前播放
+  const cancelsBefore = h.outbound.filter((m) => m.type === M.TTS_CANCEL).length;
+  h.publicSettings.blogMode = false;
+  await h.contentSend({ type: M.SETTINGS_CHANGED });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    h.outbound.filter((m) => m.type === M.TTS_CANCEL).length, cancelsBefore,
+    '云源下博客开关翻转不应取消当前播放'
+  );
 });

@@ -61,7 +61,7 @@ test('既有 id 全部保留（按 id 绑定的 JS 不回归）', () => {
     'azure-voice-hint', 'local-config-status', 'input-local-endpoint', 'input-local-ref', 'btn-local-clear',
     'local-ref-note', 'textarea-local-reftext', 'select-local-voice', 'btn-preview-local', 'local-health-status',
     'select-voice', 'btn-preview-browser', 'voice-hint', 'toggle-asr', 'btn-clear-cache', 'cache-note',
-    'btn-export-diagnostics', 'diagnostics-note', 'errors-count', 'errors-list'];
+    'btn-export-diagnostics', 'diagnostics-note', 'errors-count', 'errors-list', 'toggle-blog', 'blog-note'];
   const missing = ids.filter(id => !hasId(HTML, id));
   assert.deepEqual(missing, []);
 });
@@ -83,4 +83,19 @@ test('popup.js 接了两视图与音源下拉，旧 radio 逻辑已移除', () =
 
 test('错误计数为 0 时摘要显示暂无', () => {
   assert.match(JS, /errors\.length \? String\(errors\.length\) : '暂无'/);
+});
+
+test('博客模式开关存在、三条提示齐全、非本地音源动态提示已接线', () => {
+  assert.ok(hasId(HTML, 'toggle-blog'), '缺少博客模式开关');
+  assert.ok(hasId(HTML, 'blog-note'), '缺少博客模式动态提示容器');
+  const blogPos = HTML.indexOf('id="toggle-blog"');
+  const around = HTML.slice(Math.max(0, blogPos - 1200), blogPos + 400);
+  ['松同步', '10-20s', '本地引擎'].forEach((k) => {
+    assert.ok(around.indexOf(k) >= 0, '博客提示缺少「' + k + '」');
+  });
+  assert.match(JS, /\$\('toggle-blog'\)\.addEventListener\('change'/, '开关未接线');
+  assert.match(JS, /blogMode: !!e\.target\.checked/, '开关必须保存 blogMode');
+  assert.match(JS, /M\.SETTINGS_CHANGED/, '开关切换必须通知 content');
+  assert.match(JS, /blog-note/, '动态提示未渲染');
+  assert.match(JS, /维持逐句/, '非本地音源提示应说明维持逐句');
 });

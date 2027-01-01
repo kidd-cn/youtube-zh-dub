@@ -204,7 +204,12 @@
 
   function modeLabel() {
     if (state.mode === MODE.CAPTIONS) {
-      return state.captionKind === 'manual' ? '字幕模式（英文人工字幕）' : '字幕模式（英文自动字幕）';
+      const base = state.captionKind === 'manual' ? '字幕模式（英文人工字幕）' : '字幕模式（英文自动字幕）';
+      // 博客模式开着但音源非本地：页面持续提示维持逐句（设计 v1 仅本地引擎）。
+      if (settings.blogMode && settings.ttsProvider !== 'local') {
+        return base + ' · 博客模式需本地引擎，已维持逐句';
+      }
+      return base;
     }
     if (state.mode === MODE.ASR) return 'ASR 备用模式';
     return '未开启';
@@ -844,6 +849,12 @@
     scheduler.setPlaybackRate(videoEl ? videoEl.playbackRate : 1);
   }
 
+  // 博客配音实际生效条件：开关开 + 手动选择本地引擎 + 字幕模式（云 TTS/浏览器内置/ASR 维持逐句，
+  // 设计 v1 仅本地引擎受支持）。
+  function blogDubActive() {
+    return !!(settings.blogMode && settings.ttsProvider === 'local' && state.mode === MODE.CAPTIONS);
+  }
+
   function startCaptions(units, kind) {
     state.mode = MODE.CAPTIONS;
     state.captionKind = kind;
@@ -852,7 +863,7 @@
     state.asrNeedsGesture = false;
     state.nonEnglish = false;
     state.status = 'loading';
-    state.message = kind === 'manual' ? '字幕模式（英文人工字幕）' : '字幕模式（英文自动字幕）';
+    state.message = modeLabel();
     state.currentSentence = '';
     state.currentOriginal = '';
     resetTranslationQueue();
@@ -868,7 +879,7 @@
       if (t != null) scheduler.setTime(t);
       scheduler.setPaused(!!(videoEl && videoEl.paused));
       // 博客模式 + 本地引擎：按段落合并（源 units 保留在 rawCaptionUnits，开关切换时重新合并）
-      const effUnits = (settings.blogMode && settings.ttsProvider === 'local' && Y.mergeUnitsForBlog)
+      const effUnits = (blogDubActive() && Y.mergeUnitsForBlog)
         ? Y.mergeUnitsForBlog(units)
         : units;
       scheduler.loadUnits(effUnits);
@@ -1116,7 +1127,7 @@
           epoch: intentEpoch,
           videoId: state.videoId,
           text: unitText,
-          blogMode: settings.blogMode === true,
+          blogMode: blogDubActive(),
           title: state.title || '',
           description: state.description || ''
         }).then(function (resp) {
@@ -1723,13 +1734,18 @@
         scheduler.overrunResyncCount = 0;
       }
     }
-    // 博客模式开关切换：重新合并字幕单元并重载（取消当前播放，块级重对齐）
-    if (prev && prev.blogMode !== settings.blogMode && state.mode === MODE.CAPTIONS && rawCaptionUnits && scheduler) {
+    // 博客配音有效性变化（开关翻转，或本地 ↔ 非本地音源切换）：重新合并字幕单元并重载，
+    // 取消当前播放与在途翻译后块级重对齐。有效性不变（如云源之间切换）则不打扰当前播放。
+    const prevBlogDub = !!(prev && prev.blogMode && prev.ttsProvider === 'local');
+    if (prev && state.mode === MODE.CAPTIONS && rawCaptionUnits && scheduler &&
+      prevBlogDub !== blogDubActive()) {
       try { bgSend({ type: M.TTS_CANCEL }).then(function () {}); } catch (e) {}
-      const effUnits = (settings.blogMode && settings.ttsProvider === 'local' && Y.mergeUnitsForBlog)
+      resetTranslationQueue();
+      const effUnits = (blogDubActive() && Y.mergeUnitsForBlog)
         ? Y.mergeUnitsForBlog(rawCaptionUnits)
         : rawCaptionUnits.map(function (u) { return Object.assign({}, u); });
       scheduler.loadUnits(effUnits);
+      state.message = modeLabel();
     }
     if (!prev) return;
     const apiChanged = prev.hasApiKey !== settings.hasApiKey;
