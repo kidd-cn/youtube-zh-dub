@@ -671,7 +671,8 @@ test('TTSManager local timeout falls back per-sentence without sticky degradatio
   assert.equal(browser.calls[0].text, '短句');
   const state = manager.getState();
   assert.equal(state.degraded, false);
-  assert.match(state.lastFallbackReason, /首音频超过/);
+  // 竞态容忍：看门狗与内层 deadline 谁先触发都是 timeout 类失败（文案二选一），语义等价
+  assert.match(state.lastFallbackReason, /首音频超过|请求超时/);
 
   // s2：不粘性 → 再次尝试 local，这次成功
   mode = 'ok';

@@ -408,6 +408,57 @@
     }
   }
 
+  const SI_PUNCT = '，；：、！？,;:?.';
+
+  // 同传预拆分：在 ≤maxChars 范围内找最后一个从句标点（标点归左段）作为断点；
+  // 无标点 → 最后一个英文空格；无空格 → 硬切。返回切点下标，无需拆返回 -1。
+  function findSimulcastSplit(text, maxChars) {
+    if (text.length <= maxChars) return -1;
+    for (let i = Math.min(maxChars, text.length) - 1; i >= Math.max(0, maxChars - 40); i--) {
+      if (SI_PUNCT.indexOf(text[i]) >= 0) return i + 1;
+    }
+    const sp = text.lastIndexOf(' ', maxChars - 1);
+    if (sp > 0) return sp;
+    return maxChars;
+  }
+
+  function splitUnitForSimulcast(units, maxChars) {
+    // 同传模式长句预拆分：>maxChars 的 unit 在从句标点/词界处递归拆分为 ≤maxChars 的
+    // sub-unit（字段全保留，时长按字符占比顺序分配）。纯函数，不改输入。
+    const mc = Number(maxChars) > 0 ? Number(maxChars) : 80;
+    const list = Array.isArray(units) ? units : [];
+    const out = [];
+    for (const u of list) {
+      if (!u) continue;
+      const text = String(u.text || '');
+      if (text.length <= mc) {
+        out.push(Object.assign({}, u));
+        continue;
+      }
+      const start0 = Number(u.start) || 0;
+      const end0 = Number(u.end) || start0;
+      const span = Math.max(0.2, end0 - start0);
+      let rest = text;
+      let segStart = start0;
+      let guard = 0;
+      while (rest.length > mc && guard < 50) {
+        guard += 1;
+        let cut = findSimulcastSplit(rest, mc);
+        // 词界断点：左段不含尾空格，右段剥前导空格（拼接时以空格还原）
+        const right = rest.slice(cut).replace(/^ +/, '');
+        const left = rest.slice(0, cut);
+        rest = right;
+        const segEnd = segStart + span * (left.length / text.length);
+        out.push(Object.assign({}, u, { text: left, start: segStart, end: segEnd }));
+        segStart = segEnd;
+      }
+      if (rest.length) {
+        out.push(Object.assign({}, u, { text: rest, start: segStart, end: Math.max(segStart + 0.2, end0) }));
+      }
+    }
+    return out;
+  }
+
   function mergeUnitsForBlog(units, opts) {
     // 博客模式分块：相邻 unit（间隔 < gapSec）合并成块，整块翻译+合成+连续播放。
     // 首个输出块受 firstMaxChars 约束（小首块快速出声），其余块 maxChars；时长超 maxSec 断块。
@@ -468,7 +519,8 @@
     findUnitIndexAtTime: findUnitIndexAtTime,
     findPickIndex: findPickIndex,
     computeEffectiveRate: computeEffectiveRate,
-    mergeUnitsForBlog: mergeUnitsForBlog
+    mergeUnitsForBlog: mergeUnitsForBlog,
+    splitUnitForSimulcast: splitUnitForSimulcast
   };
 
   root.YTZH = Object.assign(root.YTZH || {}, api);

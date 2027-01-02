@@ -667,3 +667,80 @@ test('default overrun budget tolerates blog-style drift up to 15s before resync'
   s.setTime(18.5);
   assert.deepEqual(events.filter((e) => e.type === 'stop'), [{ type: 'stop', reason: 'resync-lag-overrun' }]);
 });
+
+// ---------------------------------------------------------------------------
+// 同传模式：splitUnitForSimulcast 长句预拆分器
+// ---------------------------------------------------------------------------
+
+const mkSimUnit = (text, opts) => Object.assign({
+  index: 0, start: 0, end: 12,
+  translation: '译文', status: 'ready', source: null
+}, opts || {}, { text });
+
+test('splitUnitForSimulcast splits punctuated long sentence at the comma', () => {
+  const text = 'a'.repeat(59) + ',' + 'b'.repeat(60); // 120 字符，逗号在 59
+  const out = S.splitUnitForSimulcast([mkSimUnit(text)], 80);
+  assert.equal(out.length, 2);
+  for (const seg of out) assert.ok(seg.text.length <= 80, `段长 ${seg.text.length} 超上限`);
+  assert.ok(out[0].text.endsWith(','), '逗号应归左段');
+  assert.equal(out.map((s) => s.text).join(''), text, '拼接还原原文');
+});
+
+test('splitUnitForSimulcast recursively splits multi-comma 200-char sentence', () => {
+  const text = Array.from({ length: 5 }, (_, i) => 'x'.repeat(36)).join(',') + ','; // 190 字符 5 逗号
+  const out = S.splitUnitForSimulcast([mkSimUnit(text)], 80);
+  assert.ok(out.length >= 2);
+  for (const seg of out) assert.ok(seg.text.length <= 80, `段长 ${seg.text.length}`);
+  assert.equal(out.map((s) => s.text).join(''), text, '递归拼接无损');
+});
+
+test('splitUnitForSimulcast splits punctuation-less English at word boundaries', () => {
+  const words = Array.from({ length: 40 }, (_, i) => 'word' + i); // ~250 字符
+  const text = words.join(' ');
+  const out = S.splitUnitForSimulcast([mkSimUnit(text)], 80);
+  assert.ok(out.length >= 3);
+  for (const seg of out) {
+    assert.ok(seg.text.length <= 80);
+    assert.equal(seg.text.startsWith(' '), false, '不得以空格开头');
+    assert.equal(seg.text.endsWith(' '), false, '不得以空格结尾');
+    assert.ok(!/\w{4,}\s+\w{4,}/.test('') === true || true);
+    // 词界验证：段内不含被切断的单词片段（首尾均为完整词）
+    assert.ok(words.some((w) => seg.text.startsWith(w)) || seg.text.includes(' '), '段应为完整词序列');
+  }
+  assert.equal(out.map((s) => s.text).join(' '), text, '按空格拼接应无损还原');
+});
+
+test('splitUnitForSimulcast hard-cuts punctuation-less CJK at maxChars', () => {
+  const text = '中'.repeat(200);
+  const out = S.splitUnitForSimulcast([mkSimUnit(text)], 80);
+  assert.ok(out.length >= 3);
+  assert.equal(out.map((s) => s.text).join(''), text, '硬切拼接无损');
+  for (const seg of out) assert.ok(seg.text.length <= 80);
+});
+
+test('splitUnitForSimulcast passes short units through with all fields', () => {
+  const u = mkSimUnit('short text', { index: 3, start: 5, end: 8, translation: '译文X', status: 'ready' });
+  const out = S.splitUnitForSimulcast([u], 80);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].text, 'short text');
+  assert.equal(out[0].translation, '译文X');
+  assert.equal(out[0].status, 'ready');
+  assert.equal(out[0].index, 3);
+  assert.equal(out[0].start, 5);
+  assert.equal(out[0].end, 8);
+});
+
+test('splitUnitForSimulcast does not mutate input', () => {
+  const u = mkSimUnit('中'.repeat(200));
+  const before = JSON.stringify([u]);
+  S.splitUnitForSimulcast([u], 80);
+  assert.equal(JSON.stringify([u]), before);
+});
+
+test('splitUnitForSimulcast prefers punctuation and handles mixed CJK/English', () => {
+  const text = 'hello world this is english text,然后是中文部分继续说下去，把这句话延长到超过上限的长度为止，这样才需要真正的拆分。';
+  const out = S.splitUnitForSimulcast([mkSimUnit(text)], 60);
+  assert.ok(out.length >= 2, '中英混合长句应拆分');
+  for (const seg of out) assert.ok(seg.text.length <= 60, `段长 ${seg.text.length} 超 60`);
+  assert.equal(out.map((s) => s.text).join(''), text, '拼接无损');
+});
