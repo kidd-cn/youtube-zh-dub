@@ -772,3 +772,40 @@ test('translation prompts strip filler particles and version the cache signature
   const k1b = A.buildCacheKey('v', 'Hello', { promptVer: 1 });
   assert.equal(k1, k1b, '同参数签名应稳定');
 });
+
+// ---------------------------------------------------------------------------
+// 同传模式：SI 压缩翻译变体 + 窗口预算
+// ---------------------------------------------------------------------------
+
+test('simultaneous mode uses SI prompt with window budget, 384 tokens and distinct cache sig', async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url: String(url), body: init && init.body ? JSON.parse(init.body) : null });
+    return jsonResponse({
+      choices: [{ message: { content: '中文译文' } }],
+      usage: { total_tokens: 10 }
+    });
+  };
+  await A.translateText({
+    apiKey: 'k', text: 'Hello world, this is a test.', videoId: 'v',
+    dubMode: 'simultaneous', windowSec: 8,
+    models: ['glm-4.7-flash'], timeoutMs: 5000, fetchImpl: fetchImpl
+  });
+  assert.equal(seen.length, 1);
+  const body = seen[0].body;
+  assert.equal(body.max_tokens, 384, 'SI 译文 ≤55 字，维持 384 默认');
+  const sys = body.messages[0].content;
+  assert.ok(/同声传译|译员/.test(sys) && /预算|概括|超长/.test(sys), 'SI 指令应含同传压缩要求');
+  const user = body.messages[body.messages.length - 1].content;
+  assert.ok(/8 秒/.test(user), `user 消息应携带窗口预算，实际：${user.slice(0, 120)}`);
+  assert.ok(/24 字/.test(user), '预算字数应按 windowSec×3 换算');
+
+  // 缓存签名：dubMode / windowSec 档位参与
+  const kSi8 = A.buildCacheKey('v', 'Hello world, this is a test.', { dubMode: 'simultaneous', windowSec: 8 });
+  const kSi15 = A.buildCacheKey('v', 'Hello world, this is a test.', { dubMode: 'simultaneous', windowSec: 15 });
+  const kSentence = A.buildCacheKey('v', 'Hello world, this is a test.', { dubMode: 'sentence', windowSec: 8 });
+  assert.notEqual(kSi8, kSi15, 'windowSec 档位应改变缓存签名');
+  assert.notEqual(kSi8, kSentence, 'dubMode 应改变缓存签名');
+  const kSi8b = A.buildCacheKey('v', 'Hello world, this is a test.', { dubMode: 'simultaneous', windowSec: 8 });
+  assert.equal(kSi8, kSi8b, '同参数签名稳定');
+});

@@ -166,7 +166,30 @@
     ];
   }
 
+  // 同传模式翻译指令：译员式三原则（信息主体完整 / 省略修饰与填充 / 按窗口预算压缩）。
+  // 预算数字由 user 消息携带（原声 N 秒 → 中文 ≈ N×3 字）。
+  function translateSystemPromptSimultaneous() {
+    return [
+      '你是一名专业中文同声传译。用户给出的英文文本对应的原声马上就要说完，你需要立刻给出中文译文。',
+      '三原则：',
+      '1. 信息主体完整：不丢主干信息（谁、做了什么、关键数字与结论）。',
+      '2. 省略修饰：填充词、重复、客套、次要从句一律舍弃；用最紧凑的中文表达同样的事实。',
+      '3. 严格按预算控制长度：用户会给出原声时长预算，译文宁可概括，也绝不能超长——超长意味着下一句还没说完你这句还在说。',
+      '4. 只输出中文译文本身；不要解释、引号、markdown、编号或英文原文。',
+      '5. 删除口头填充词：um、uh、er、you know、I mean、like（作口头禅时）一律不译；有语法功能的语气词正常保留。',
+      '6. 人名、品牌、数字沿用通行读法。'
+    ].join('\n');
+  }
+
   function buildTranslationMessages(input) {
+    if (input && input.dubMode === 'simultaneous') {
+      const win = Number(input.windowSec) > 0 ? Number(input.windowSec) : 8;
+      const budgetChars = Math.round(win * 3);
+      return [
+        { role: 'system', content: translateSystemPromptSimultaneous() },
+        { role: 'user', content: '原声约 ' + win + ' 秒，中文译文控制在约 ' + budgetChars + ' 字以内（宁可概括，不可超长）。英文原文：\n' + String(input.text || '').trim() }
+      ];
+    }
     if (input && input.blogMode) {
       // 博客模式：整段忠实翻译，无标题/简介上下文、无逐句压缩指令
       return [
@@ -529,6 +552,8 @@
         description: useMinimal ? '' : input.description,
         minimalPrompt: useMinimal,
         blogMode: !!input.blogMode,
+        dubMode: input.dubMode,
+        windowSec: input.windowSec,
         model: model
       });
       const attemptController = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -769,6 +794,8 @@
       description: opts.description || '',
       minimal: !!opts.minimalPrompt,
       blog: !!opts.blogMode,
+      dub: opts.dubMode || 'sentence',
+      win: opts.windowSec || '',
       promptVer: opts.promptVer || 1
     })) : '';
     return [version, String(videoId || 'unknown'), kind, h, promptSig].join('::');
@@ -780,6 +807,7 @@
     cancelledError: cancelledError,
     CACHE_KEY_VERSION: CACHE_KEY_VERSION,
     translateSystemPrompt: translateSystemPrompt,
+    translateSystemPromptSimultaneous: translateSystemPromptSimultaneous,
     translateSystemPromptBlog: translateSystemPromptBlog,
     translateMinimalSystemPrompt: translateMinimalSystemPrompt,
     trimContext: trimContext,
