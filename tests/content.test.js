@@ -344,12 +344,14 @@ test('P1-5: network failure without fallback surfaces retryable error instead of
 test('blog mode: local engine + captions merges units into one block, TRANSLATE carries blogMode=true', async () => {
   const held = [];
   const h = createHarness({
-    publicSettings: { blogMode: true, ttsProvider: 'local' },
+    publicSettings: { dubMode: 'paragraph', ttsProvider: 'local' },
     onTranslate(msg, respond) { held.push({ msg, respond }); }
   });
   assert.ok(await h.waitFor(() => held.length >= 1));
   const first = held[0].msg;
-  assert.equal(first.blogMode, true, 'TRANSLATE 必须携带 blogMode=true');
+  assert.equal(first.blogMode, true, 'TRANSLATE 携带 blogMode=true');
+  assert.equal(first.dubMode, 'paragraph', 'TRANSLATE 携带 dubMode=paragraph');
+  assert.ok(Number.isFinite(first.windowSec) && first.windowSec >= 1, 'TRANSLATE 携带 windowSec');
   assert.ok(String(first.text).includes('First sentence here.'), '首块应含首句');
   assert.ok(String(first.text).includes('Third sentence is short.'), '三句字幕 gap<1.5s 应合并为同一块');
   const state = await h.contentSend({ type: M.GET_STATE });
@@ -360,7 +362,7 @@ test('blog mode: local engine + captions merges units into one block, TRANSLATE 
 test('blog mode: non-local provider keeps sentence units, blogMode=false and page hint shows', async () => {
   const held = [];
   const h = createHarness({
-    publicSettings: { blogMode: true, ttsProvider: 'minimax' },
+    publicSettings: { dubMode: 'paragraph', ttsProvider: 'minimax' },
     onTranslate(msg, respond) { held.push({ msg, respond }); }
   });
   assert.ok(await h.waitFor(() => held.length >= 1));
@@ -376,7 +378,7 @@ test('blog mode: non-local provider keeps sentence units, blogMode=false and pag
 test('blog mode: ASR mode never carries blogMode (ASR is a blog non-goal)', async () => {
   const held = [];
   const h = createHarness({
-    publicSettings: { blogMode: true, ttsProvider: 'local' },
+    publicSettings: { dubMode: 'paragraph', ttsProvider: 'local' },
     withTracks: false,
     onTranslate(msg, respond) { held.push({ msg, respond }); }
   });
@@ -396,7 +398,7 @@ test('blog mode toggle: reload units, cancel playback and in-flight translation,
   const held = [];
   const translateCancels = [];
   const h = createHarness({
-    publicSettings: { blogMode: false, ttsProvider: 'local' },
+    publicSettings: { dubMode: 'sentence', ttsProvider: 'local' },
     onTranslate(msg, respond) { held.push({ msg, respond }); },
     onBg(msg, respond) {
       if (msg.type === M.TRANSLATE_CANCEL) translateCancels.push(msg.requestIds || []);
@@ -407,7 +409,7 @@ test('blog mode toggle: reload units, cancel playback and in-flight translation,
   const firstRequestId = held[0].msg.requestId;
   assert.equal(held[0].msg.blogMode, false);
 
-  h.publicSettings.blogMode = true;
+  h.publicSettings.dubMode = 'paragraph';
   await h.contentSend({ type: M.SETTINGS_CHANGED });
   await h.flush();
 
@@ -433,7 +435,7 @@ test('blog mode toggle: reload units, cancel playback and in-flight translation,
 test('blog mode: local->cloud provider switch reloads to sentences; cloud-side toggle never cancels playback', async () => {
   const held = [];
   const h = createHarness({
-    publicSettings: { blogMode: true, ttsProvider: 'local' },
+    publicSettings: { dubMode: 'paragraph', ttsProvider: 'local' },
     onTranslate(msg, respond) { held.push({ msg, respond }); }
   });
   assert.ok(await h.waitFor(() => held.some((x) => x.msg.blogMode === true)));
@@ -450,7 +452,7 @@ test('blog mode: local->cloud provider switch reloads to sentences; cloud-side t
 
   // 云源下翻转 blogMode：博客有效性不变（始终关闭），不得打扰当前播放
   const cancelsBefore = h.outbound.filter((m) => m.type === M.TTS_CANCEL).length;
-  h.publicSettings.blogMode = false;
+  h.publicSettings.dubMode = 'sentence';
   await h.contentSend({ type: M.SETTINGS_CHANGED });
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(

@@ -1190,11 +1190,22 @@ test('busy shed count is serialized through getState for the popup', async () =>
   assert.equal(manager.getState().busyShedCount, 1, 'popup 读的是 getState，计数必须序列化');
 });
 
-test('local deadline cap widens to 90s in blog mode only', async () => {
-  const mk = (blog) => makeManager(() => new Promise(() => {}), {
-    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local', blogMode: blog }))
+test('local deadline caps differ by dubMode (paragraph 90s / others 15s)', async () => {
+  const mk = (dub) => makeManager(() => new Promise(() => {}), {
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local', dubMode: dub }))
   });
-  // 300 字：名义公式本封顶 localSynthMaxMs=15000；博客模式公式上限 = hardCap 90000
-  assert.equal(mk(false).manager.localDeadlineMs('字'.repeat(300)), 15000);
-  assert.equal(mk(true).manager.localDeadlineMs('字'.repeat(300)), 90000);
+  // 300 字：名义公式本封顶 localSynthMaxMs=15000；paragraph 模式公式上限 = hardCap 90000
+  assert.equal(mk('paragraph').manager.localDeadlineMs('字'.repeat(300)), 90000);
+  assert.equal(mk('simultaneous').manager.localDeadlineMs('字'.repeat(300)), 15000);
+  assert.equal(mk('sentence').manager.localDeadlineMs('字'.repeat(300)), 15000);
+});
+
+test('local deadline caps differ by dubMode (paragraph 90s / others 15s)', async () => {
+  const mk = (dub) => makeManager(() => new Promise(() => {}), {
+    settings: MT.normalizeTtsSettings(Object.assign({}, BASE, LOCAL_SETTINGS, { ttsProvider: 'local', dubMode: dub }))
+  });
+  // 300 字：名义公式本封顶 localSynthMaxMs=15000；paragraph 模式公式上限 = hardCap 90000
+  assert.equal(mk('paragraph').manager.localDeadlineMs('字'.repeat(300)), 90000);
+  assert.equal(mk('simultaneous').manager.localDeadlineMs('字'.repeat(300)), 15000);
+  assert.equal(mk('sentence').manager.localDeadlineMs('字'.repeat(300)), 15000);
 });

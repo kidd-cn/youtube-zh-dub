@@ -20,6 +20,8 @@
     }
     if (typeof src.enabledPreference === 'boolean') out.enabledPreference = src.enabledPreference;
     if (typeof src.blogMode === 'boolean') out.blogMode = src.blogMode;
+    const DUB_MODES = ['sentence', 'paragraph', 'simultaneous'];
+    out.dubMode = DUB_MODES.indexOf(src.dubMode) >= 0 ? src.dubMode : (C.DEFAULT_SETTINGS.dubMode || 'sentence');
     if (typeof src.voiceName === 'string') out.voiceName = src.voiceName.trim();
     if (PROVIDER_VALUES.indexOf(src.ttsProvider) >= 0) out.ttsProvider = src.ttsProvider;
     [
@@ -57,6 +59,10 @@
     const hasNewProviderShape = ['minimaxApiKey', 'minimaxGroupId', 'doubaoAppId', 'doubaoAccessToken', 'zhipuApiKey']
       .some(function (key) { return Object.prototype.hasOwnProperty.call(raw, key); });
     if (!hasNewProviderShape && raw.ttsProvider === 'azure') next.ttsProvider = 'auto';
+    // dubMode 迁移：旧 blogMode=true → paragraph（dubMode 已存在则不动）
+    if (next.dubMode == null) {
+      next.dubMode = raw.blogMode === true ? 'paragraph' : (C.DEFAULT_SETTINGS.dubMode || 'sentence');
+    }
     return next;
   }
 
@@ -124,6 +130,7 @@
     return {
       enabledPreference: !!s.enabledPreference,
       blogMode: !!s.blogMode,
+      dubMode: s.dubMode || 'sentence',
       baseRate: Number(s.baseRate) || 1,
       asrFallbackEnabled: s.asrFallbackEnabled !== false,
       ttsProvider: s.ttsProvider || 'auto',
@@ -145,7 +152,7 @@
 
   // Offscreen TTS 文档只需这些字段；参考音频/凭据不随每次设置变更重复推送。
   const TTS_SETTING_KEYS = [
-    'ttsProvider', 'voiceName', 'blogMode',
+    'ttsProvider', 'voiceName', 'blogMode', 'dubMode',
     'minimaxApiKey', 'minimaxGroupId', 'minimaxVoiceName',
     'doubaoAppId', 'doubaoAccessToken', 'doubaoCluster', 'doubaoVoiceName',
     'zhipuApiKey', 'zhipuVoiceName',

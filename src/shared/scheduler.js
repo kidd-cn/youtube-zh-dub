@@ -459,6 +459,17 @@
     return out;
   }
 
+  const BLOG_CHUNK_OPTS = { gapSec: 1.5, maxSec: 25, maxChars: 600, firstMaxChars: 90 };
+  const SI_CHUNK_OPTS = { gapSec: 0.8, maxSec: 8, maxChars: 80, firstMaxChars: 60 };
+
+  // 按播放模式产出配音单元：sentence 原样 / paragraph 段落合并 / simultaneous 预拆分+小塊合并。
+  // 非法模式回退 sentence 原样。
+  function buildUnitsForMode(units, dubMode) {
+    if (dubMode === 'paragraph') return mergeUnitsForBlog(units, BLOG_CHUNK_OPTS);
+    if (dubMode === 'simultaneous') return mergeUnitsForBlog(splitUnitForSimulcast(units, SI_CHUNK_OPTS.maxChars), SI_CHUNK_OPTS);
+    return units;
+  }
+
   function mergeUnitsForBlog(units, opts) {
     // 博客模式分块：相邻 unit（间隔 < gapSec）合并成块，整块翻译+合成+连续播放。
     // 首个输出块受 firstMaxChars 约束（小首块快速出声），其余块 maxChars；时长超 maxSec 断块。
@@ -520,7 +531,8 @@
     findPickIndex: findPickIndex,
     computeEffectiveRate: computeEffectiveRate,
     mergeUnitsForBlog: mergeUnitsForBlog,
-    splitUnitForSimulcast: splitUnitForSimulcast
+    splitUnitForSimulcast: splitUnitForSimulcast,
+    buildUnitsForMode: buildUnitsForMode
   };
 
   root.YTZH = Object.assign(root.YTZH || {}, api);

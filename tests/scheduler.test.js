@@ -744,3 +744,22 @@ test('splitUnitForSimulcast prefers punctuation and handles mixed CJK/English', 
   for (const seg of out) assert.ok(seg.text.length <= 60, `段长 ${seg.text.length} 超 60`);
   assert.equal(out.map((s) => s.text).join(''), text, '拼接无损');
 });
+
+test('buildUnitsForMode produces per-mode chunk shapes', () => {
+  const units = Array.from({ length: 6 }, (_, i) => bu(i, i * 3.2, i * 3.2 + 3, 40));
+  const sourceText = units.map((u) => u.text).join(' ');
+
+  const sentence = S.buildUnitsForMode(units, 'sentence');
+  assert.equal(sentence.length, 6, 'sentence 原样');
+
+  const para = S.buildUnitsForMode(units, 'paragraph');
+  assert.ok(para.length < 6, 'paragraph 应合并');
+  for (const blk of para) assert.ok(blk.text.length <= 600, 'paragraph 块 ≤600');
+
+  const si = S.buildUnitsForMode(units, 'simultaneous');
+  for (const blk of si) assert.ok(blk.text.length <= 80, `simultaneous 块 ${blk.text.length} 超 80`);
+  assert.equal(si.map((b) => b.text).join(' '), sourceText, 'simultaneous 拆分+合并无损');
+
+  const invalid = S.buildUnitsForMode(units, 'nope');
+  assert.equal(invalid.length, 6, '非法模式回退 sentence 原样');
+});

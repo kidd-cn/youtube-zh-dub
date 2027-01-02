@@ -56,7 +56,8 @@
       voiceName: '',
       baseRate: 1.0,
       asrFallbackEnabled: true,
-      blogMode: false,
+      blogMode: false, // 已由 dubMode 取代：仅用于旧数据迁移读取
+      dubMode: 'sentence', // 'sentence' | 'paragraph' | 'simultaneous'
       ttsProvider: 'auto',                   // auto priority or a manual provider
       minimaxApiKey: '', minimaxGroupId: '', minimaxVoiceName: 'Chinese (Mandarin)_Sweet_Lady',
       doubaoAppId: '', doubaoAccessToken: '', doubaoCluster: 'volcano_tts', doubaoVoiceName: 'zh_female_tianmeitaozi_mars_bigtts',

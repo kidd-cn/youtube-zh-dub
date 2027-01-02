@@ -160,6 +160,7 @@
     });
     out.ttsProvider = (out.ttsProvider === 'auto' || PROVIDERS.indexOf(out.ttsProvider) >= 0) ? out.ttsProvider : 'auto';
     out.blogMode = !!src.blogMode;
+    out.dubMode = ['sentence', 'paragraph', 'simultaneous'].indexOf(src.dubMode) >= 0 ? src.dubMode : 'sentence';
     out.azureRegion = sanitizeRegion(out.azureRegion);
     out.localEndpoint = sanitizeLocalEndpoint(out.localEndpoint);
     if (out.localRefAudio.length > LOCAL_REF_AUDIO_MAX_CHARS) out.localRefAudio = '';
@@ -944,8 +945,8 @@
     localDeadlineMs(text) {
       const chars = Math.max(1, String(text || '').length);
       // 博客模式（整段长文本）合成预算硬顶放宽到 90s；非博客维持 15000（自适应上限 22500）
-      const formulaMax = this.settings.blogMode ? 90000 : this.localSynthMaxMs;
-      const hardCap = this.settings.blogMode ? 90000 : this.localSynthMaxMs * 1.5;
+      const formulaMax = this.settings.dubMode === 'paragraph' ? 90000 : this.localSynthMaxMs;
+      const hardCap = this.settings.dubMode === 'paragraph' ? 90000 : this.localSynthMaxMs * 1.5;
       let ms = localSynthTimeoutMsFor(text, {
         msPerChar: this.localSynthMsPerChar,
         minMs: this.localSynthMinMs,

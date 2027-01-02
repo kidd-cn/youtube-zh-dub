@@ -201,3 +201,19 @@ test('pickTtsSettings carries blogMode to the offscreen TTS settings payload', (
   assert.equal(MT.normalizeTtsSettings(Object.assign({}, tts)).blogMode, true, 'offscreen 归一化后仍保留');
   assert.equal(MT.normalizeTtsSettings({}).blogMode, false, '缺省归一化为关');
 });
+
+test('dubMode enum, blogMode migration and public settings', () => {
+  const ok = S.sanitizeSettings({ dubMode: 'simultaneous' });
+  assert.equal(ok.dubMode, 'simultaneous');
+  const invalid = S.sanitizeSettings({ dubMode: 'nope' });
+  assert.equal(invalid.dubMode, 'sentence', '非法值回退 sentence');
+  const fresh = S.sanitizeSettings({});
+  assert.equal(fresh.dubMode, 'sentence', '默认 sentence');
+  // 迁移：dubMode 缺失且 blogMode=true → paragraph
+  const mig = S.migrateSettings({ blogMode: true });
+  assert.equal(mig.dubMode, 'paragraph', 'blogMode=true 应迁移为 paragraph');
+  const migOff = S.migrateSettings({ blogMode: false });
+  assert.equal(migOff.dubMode, 'sentence', 'blogMode=false 迁移为 sentence');
+  const pub = S.toPublicSettings({ dubMode: 'simultaneous', apiKey: 'k' });
+  assert.equal(pub.dubMode, 'simultaneous');
+});
