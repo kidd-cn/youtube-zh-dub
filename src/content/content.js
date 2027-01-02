@@ -901,6 +901,14 @@
         : units;
       scheduler.loadUnits(effUnits);
       scheduler.setActive(true);
+      // 同传模式：投机预热——首两块立即发起翻译（urgent），把 GLM RTT 移出首音关键路径
+      if (settings.dubMode === 'simultaneous' && settings.ttsProvider === 'local') {
+        const firstTwo = effUnits.slice(0, 2);
+        for (const u of firstTwo) {
+          if (u.translation) continue;
+          enqueueTranslation(u, true);
+        }
+      }
     }
     applyMuteState();
     updateControlButton();
